@@ -68,23 +68,6 @@ which is probably a typing error, or else for one that is not a multiple of
 - `--rw` opens the whole disk with `O_EXCL`. This fails with `EBUSY` while
   any partition of the disk is mounted.
 
-## Status
-
-This is the first release, v0.0.1. CI runs these tests on amd64 and arm64
-for each change:
-
-- Restores of a partclone torrent of an ext4 filesystem with block sizes of
-  1024 and 4096 bytes, from a seeder to a leecher on loop devices of 1 GiB.
-  The clients are libtorrent, Transmission, qBittorrent, aria2 and EZIO.
-- A Transmission or qBittorrent leecher with partial file names on must fail
-  and change no byte.
-- A whole disk with a partition table, served with `--offset`.
-- File tools (cp, dd, rsync, fio and others) on the runner and in Debian,
-  Fedora and Alpine containers, and wget, curl and aria2c over HTTP.
-- The command line: modes, errors, exclusive open, signals and umount.
-
-Not tested: real disks, disks larger than the test devices, and speed.
-
 ## Requirements
 
 - Linux with FUSE (`/dev/fuse`).
@@ -180,9 +163,6 @@ sha256sum --check --ignore-missing "ezio-fuse-$TAG-SHA256SUMS"
 sudo install -m 755 "$BIN" /usr/local/bin/ezio-fuse
 ezio-fuse --version
 ```
-
-The release also has `LICENSE` and `ezio-fuse-TAG-THIRD-PARTY-LICENSES.txt`,
-the license notices of Go and of the modules in the binary.
 
 ### From source
 
@@ -418,7 +398,5 @@ the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 2 of the License, or (at your option) any later
 version. See [LICENSE](LICENSE).
 
-The binary also contains the Go standard library, go-fuse (BSD-3-Clause),
-zerolog (MIT), golang.org/x/sys (BSD-3-Clause) and the small modules that they
-use. `scripts/third-party-licenses.sh` collects their license notices from a
-built binary; each release carries this file.
+The release asset `ezio-fuse-TAG-LICENSES.txt` holds this license and the
+licenses of the Go standard library and of each module in the binary.
