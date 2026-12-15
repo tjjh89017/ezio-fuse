@@ -32,7 +32,9 @@ linters:
           msg: &mmap-reason >-
             a page fault on a mapping of the own FUSE mount blocks a thread
             that the Go scheduler cannot stop, which can deadlock the process;
-            map files of the mount only in a child process (mapped_test.go)
+            map files of the mount only in the mapper child of mapped_test.go,
+            which starts before the mount, because a process start while a
+            file of the mount is open can deadlock too
         - pattern: ^syscall\.Mmap$
           pkg: ^syscall$
           msg: *mmap-reason
