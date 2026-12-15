@@ -22,6 +22,10 @@ WAIT_TIMEOUT=${WAIT_TIMEOUT:-60}
 LOOPS=()
 MOUNTS=()
 PIDS=()
+# Commands that undo a change of the system, run by cleanup in order.
+UNDO=()
+# Command words put before ezio-fuse, for example to run it as another user.
+FUSE_PREFIX=()
 declare -A FUSE_PID=()
 declare -A FUSE_MNT=()
 
@@ -49,14 +53,15 @@ alive() {
 	[[ ${st%% *} != Z ]]
 }
 
-# wait_until TIMEOUT DESCRIPTION COMMAND...: poll COMMAND every 0.5 s.
+# wait_until TIMEOUT DESCRIPTION COMMAND...: poll COMMAND every POLL
+# seconds (default 0.5).
 wait_until() {
 	local t=$1 desc=$2
 	shift 2
 	local end=$((SECONDS + t))
 	until "$@"; do
 		((SECONDS < end)) || die "timeout after $t s: $desc"
-		sleep 0.5
+		sleep "${POLL:-0.5}"
 	done
 }
 
@@ -135,7 +140,9 @@ expect_fail() {
 fuse_ready() {
 	local name=$1
 	alive "${FUSE_PID[$name]}" || die "ezio-fuse $name exited before it was mounted"
-	grep -qw mounted "$LOG_DIR/fuse-$name.log" && mountpoint -q "${FUSE_MNT[$name]}"
+	# The log can hold ANSI colors, as in "ESC[1mmounted"; drop them first.
+	sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/fuse-$name.log" | grep -qw mounted &&
+		mountpoint -q "${FUSE_MNT[$name]}"
 }
 
 # start_fuse NAME DEVICE MOUNTPOINT [FLAG...]: start ezio-fuse in the
@@ -145,7 +152,8 @@ start_fuse() {
 	shift 3
 	mkdir -p "$mnt"
 	log "start ezio-fuse $name: --device $dev $* $mnt"
-	"$EZIO_FUSE_BIN" --device "$dev" "$@" "$mnt" < /dev/null > "$LOG_DIR/fuse-$name.log" 2>&1 &
+	"${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" --device "$dev" "$@" "$mnt" < /dev/null \
+		> "$LOG_DIR/fuse-$name.log" 2>&1 &
 	FUSE_PID[$name]=$!
 	FUSE_MNT[$name]=$mnt
 	PIDS+=("$!")
@@ -199,6 +207,9 @@ cleanup() {
 	done
 	for ((i = ${#LOOPS[@]} - 1; i >= 0; i--)); do
 		losetup -d "${LOOPS[$i]}" 2> /dev/null
+	done
+	for i in "${UNDO[@]}"; do
+		eval "$i"
 	done
 	if ((rc != 0)); then
 		dump_logs
