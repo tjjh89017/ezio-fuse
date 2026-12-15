@@ -122,6 +122,36 @@ ref_put() { python3 "$E2E_DIR/filecheck.py" put "$1" "$2" "$3"; }
 # dev_get DEV OFFSET LENGTH: bytes read from the device itself.
 dev_get() { python3 "$E2E_DIR/filecheck.py" get "$1" "$2" "$3"; }
 
+# make_data NAME SIZE SEED: in WORK_DIR/NAME, a source image, an extent
+# list, a directory of extent files, the start content (before.img) and the
+# expected device content after a copy of all extents (expect.img).
+make_data() {
+	local size=$2 seed=$3 d=$WORK_DIR/$1
+	rm -rf "$d/src"
+	mkdir -p "$d/src"
+	python3 "$E2E_DIR/filecheck.py" plan "$seed" "$size" "$d/extents.txt" "$d/zeros.txt"
+	gen "$seed" "$size" "$d/src.img"
+	python3 "$E2E_DIR/filecheck.py" zero "$d/src.img" "$d/zeros.txt"
+	gen "$((seed + 1))" "$size" "$d/before.img"
+	cp "$d/before.img" "$d/expect.img"
+	while read -r off len _; do
+		dev_get "$d/src.img" "$off" "$len" > "$d/src/$(hx "$off")"
+		ref_put "$d/expect.img" "$off" "$d/src/$(hx "$off")"
+	done < "$d/extents.txt"
+	# Every extent may meet the sparse logic of rsync.
+	sed 's/ [a-z-]*$/ cp-sparse/' "$d/extents.txt" > "$d/extents-sparse.txt"
+}
+
+# make_set NAME SIZE SEED: make_data, and a loop device on a copy of
+# before.img in DEVS[NAME].
+make_set() {
+	local n=$1 size=$2 d=$WORK_DIR/$1
+	make_data "$@"
+	cp "$d/before.img" "$d/dev.img"
+	new_loop "DEVS[$n]" "$d/dev.img"
+	log "set $n: $(wc -l < "$d/extents.txt") extent files, device $size bytes"
+}
+
 # is_mounted DIR: DIR is a mount point. It reads the mount table, because
 # root cannot stat a FUSE mount of another user without allow_other.
 is_mounted() {
