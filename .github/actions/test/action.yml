@@ -9,13 +9,21 @@ inputs:
     description: 'Architecture of the runner, for the artifact name'
     required: true
   target:
-    description: 'make target: test (with a coverage profile) or test-deadlock'
+    description: 'make target: test (with a coverage profile) or test-deadlock; or stress for .github/scripts/stress-go.sh'
     required: false
     default: 'test'
   limit:
     description: 'Seconds before the watchdog prints the hang diagnostics and ends the tests'
     required: false
     default: '240'
+  minutes:
+    description: 'stress: run time'
+    required: false
+    default: '30'
+  seed:
+    description: 'stress: base seed; empty for a random one'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -52,11 +60,16 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
         LIMIT: ${{ inputs.limit }}
+        MINUTES: ${{ inputs.minutes }}
+        SEED: ${{ inputs.seed }}
       run: |
-        bash .github/scripts/watchdog.sh "$LIMIT" \
-          env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
-          "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
-          "GOMODCACHE=$(go env GOMODCACHE)" make "$TARGET"
+        goenv=(env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}"
+          "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)")
+        if [ "$TARGET" = stress ]; then
+          bash .github/scripts/stress-go.sh "${goenv[@]}" | tee stress-go.out
+        else
+          bash .github/scripts/watchdog.sh "$LIMIT" "${goenv[@]}" make "$TARGET"
+        fi
 
     - name: Upload the coverage profile
       if: always() && inputs.target == 'test'

@@ -1,0 +1,140 @@
+name: Stress
+# Long random runs that look for rare races, hangs and leaks, which one CI
+# run does not show. Each job repeats rounds until its time is over and stops
+# at the first failure with the seed and a command that repeats the round.
+# Not a required check. Start it by hand: gh workflow run stress.yml -f minutes=60
+on:
+  schedule:
+    # Saturday, apart from the weekly CI run on Monday.
+    - cron: '23 18 * * 6'
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Run time of each stress job'
+        required: false
+        default: '30'
+      seed:
+        description: 'Base seed; empty for a random one'
+        required: false
+        default: ''
+  # A change of the stress files tests itself in a short run.
+  pull_request:
+    paths:
+      - .github/workflows/stress.yml
+      - .github/scripts/stress-go.sh
+      - .github/scripts/watchdog.sh
+      - tests/e2e/stress-*.sh
+      - tests/e2e/lib.sh
+      - .github/actions/e2e/action.yml
+      - .github/actions/test/action.yml
+      - tests/e2e/stressfs.py
+      - tests/e2e/procwatch.py
+
+# A run of one kind never cancels a run of another kind.
+concurrency:
+  group: stress-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "stable"
+  APP: "ezio-fuse"
+  SEED: ${{ inputs.seed || '' }}
+
+jobs:
+  build:
+    name: Build (linux/${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    outputs:
+      minutes: ${{ steps.plan.outputs.minutes }}
+      timeout: ${{ steps.plan.outputs.timeout }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Plan the run time
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT: ${{ inputs.minutes }}
+        run: |
+          minutes=30
+          [ "$EVENT" = pull_request ] && minutes=3
+          [ -n "$INPUT" ] && minutes=$INPUT
+          case $minutes in ''|*[!0-9]*) echo "minutes must be a number: $minutes"; exit 1 ;; esac
+          # The last round may end up to 10 min late, then the watchdog
+          # needs 5 min, and the setup takes up to 15 min.
+          echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
+          echo "timeout=$((minutes + 30))" >> "$GITHUB_OUTPUT"
+          echo "stress jobs: $minutes min each"
+      - name: Build
+        id: build
+        uses: ./.github/actions/build
+        with:
+          os: linux
+          arch: ${{ matrix.arch }}
+          app-name: ${{ env.APP }}
+          go-version: ${{ env.GO_VERSION }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.binary-name }}
+          path: ${{ steps.build.outputs.binary-name }}
+          retention-days: 7
+          if-no-files-found: error
+
+  go:
+    name: Go (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(needs.build.outputs.timeout) }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          arch: ${{ matrix.arch }}
+          target: stress
+          minutes: ${{ needs.build.outputs.minutes }}
+          seed: ${{ env.SEED }}
+      - name: Write job summary
+        if: always()
+        run: grep -h -E '^(STRESS|FAIL|repeat:)' stress-go.out >> "$GITHUB_STEP_SUMMARY" || true
+
+  e2e:
+    name: ${{ matrix.job.name }} (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(needs.build.outputs.timeout) }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        job:
+          - { name: Files, suite: stress-files }
+          - { name: Tools, suite: stress-tools }
+          - { name: Lifecycle, suite: stress-life }
+          - { name: BT, suite: stress-bt }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e
+        with:
+          suite: ${{ matrix.job.suite }}
+          arch: ${{ matrix.arch }}
+          binary: release
+          minutes: ${{ needs.build.outputs.minutes }}
+          seed: ${{ env.SEED }}
+          logs-name: ${{ matrix.job.suite }}-logs-${{ matrix.arch }}
