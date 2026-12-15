@@ -13,8 +13,16 @@ exec > >(tee "$LOG_DIR/cli.out") 2>&1
 need_root
 need_cmd losetup mkfs.ext4 mountpoint python3 sha256sum
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
-# For the logs only: the help text and the version of the binary under test.
-timeout 10 "$EZIO_FUSE_BIN" --help > "$LOG_DIR/help.txt" 2>&1 || true
+# --- 0. --help and no arguments.
+rc=0
+timeout 10 "$EZIO_FUSE_BIN" --help > "$LOG_DIR/help.txt" 2> "$LOG_DIR/help.err" || rc=$?
+((rc == 0)) || die "--help exits with $rc"
+[[ -s $LOG_DIR/help.txt ]] || die "--help prints nothing on stdout"
+log "ok: --help exits with 0 and prints $(wc -l < "$LOG_DIR/help.txt") lines on stdout"
+rc=0
+timeout 10 "$EZIO_FUSE_BIN" > "$LOG_DIR/noargs.out" 2>&1 || rc=$?
+((rc == 2)) || die "no arguments: exit code $rc, want 2"
+log "ok: no arguments exit with 2"
 
 MNT=$WORK_DIR/mnt
 DATA_IMG=$WORK_DIR/data.img
@@ -39,6 +47,16 @@ wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse on a mounted file system"
 ! mountpoint -q "$MNT" || die "ezio-fuse mounted a device that holds a mounted file system"
 log "ok: exit code $EXIT_RC, no mount"
 umount "$WORK_DIR/fs"
+
+# --- 1b. Fast cycles: SIGTERM at once after the "mounted" line.
+log "=== 1b. 20 fast mount and SIGTERM cycles"
+POLL=0.01
+for i in $(seq 20); do
+	start_fuse "cycle$i" "$DEV" "$MNT"
+	stop_fuse "cycle$i" TERM
+done
+POLL=0.5
+log "ok: 20 cycles, each with exit code 0 and no mount left"
 
 # --- 2. Default mode is read-only; contract checks of a read-only mount.
 log "=== 2. default mode is read-only"
@@ -82,5 +100,126 @@ umount "$MNT"
 wait_exit "${FUSE_PID[busy]}" "$WAIT_TIMEOUT" "ezio-fuse after external umount"
 ((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after an external umount"
 log "ok: external umount ended the daemon with exit code 0"
+
+# --- 5. Without root: access to the loop device only by an ACL -------------
+log "=== 5. without root"
+need_cmd setfacl setpriv fusermount3 useradd
+USER1=e2e-fuse
+USER2=e2e-other
+for u in "$USER1" "$USER2"; do
+	id -u "$u" > /dev/null 2>&1 || useradd -M -N -s /usr/sbin/nologin "$u"
+	UNDO+=("userdel $u 2> /dev/null")
+done
+id "$USER1"
+id -nG "$USER1" | grep -qw disk && die "$USER1 is in the group disk"
+sudo -l -U "$USER1" 2>&1 | head -n 3 || true
+ls -l "$(command -v fusermount3)" "$DEV"
+# The user reaches its files only below a directory it may enter.
+chmod 755 "$WORK_DIR"
+U=$WORK_DIR/user
+mkdir -p "$U/m" "$U/m2"
+install -m 755 "$EZIO_FUSE_BIN" "$U/ezio-fuse"
+chown -R "$USER1:" "$U"
+ROOT_BIN=$EZIO_FUSE_BIN
+EZIO_FUSE_BIN=$U/ezio-fuse
+# as USER CMD...: run without any capability; setpriv execs, so the pid of a
+# background job is the pid of the command.
+as() {
+	local u=$1
+	shift
+	setpriv --reuid="$u" --regid="$(id -g "$u")" --init-groups --inh-caps=-all \
+		env HOME=/ "$@"
+}
+FUSE_PREFIX=(setpriv --reuid="$USER1" --regid="$(id -g "$USER1")" --init-groups --inh-caps=-all)
+
+# start_user_fail NAME WANT FLAG...: the start as USER1 must fail and log WANT.
+start_user_fail() {
+	local name=$1 want=$2 pid
+	shift 2
+	"${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" --device "$DEV" "$@" < /dev/null \
+		> "$LOG_DIR/fuse-$name.log" 2>&1 &
+	pid=$!
+	PIDS+=("$pid")
+	wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse $name"
+	((EXIT_RC != 0)) || die "$name: ezio-fuse exited with 0, expected a failure"
+	log "$name: exit code $EXIT_RC: $(tr '\n' ' ' < "$LOG_DIR/fuse-$name.log" | cut -c1-300)"
+	grep -qiF "$want" "$LOG_DIR/fuse-$name.log" || die "$name: the log does not say \"$want\""
+}
+
+caps() {
+	grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb)' "/proc/$1/status"
+	[[ $(awk '/^CapEff/ {print $2}' "/proc/$1/status") == 0000000000000000 ]] ||
+		die "the daemon has an effective capability"
+	[[ $(awk '/^CapPrm/ {print $2}' "/proc/$1/status") == 0000000000000000 ]] ||
+		die "the daemon has a permitted capability"
+}
+
+# 5a. ACL r: read-only works, read-write fails.
+setfacl -m "u:$USER1:r" "$DEV"
+getfacl -p "$DEV"
+start_fuse u-ro "$DEV" "$U/m"
+caps "${FUSE_PID[u-ro]}"
+as "$USER1" head -c 1048576 "$U/m/1000" > "$WORK_DIR/u.out"
+dev_get "$DEV" 4096 1048576 | cmp - "$WORK_DIR/u.out" || die "read as $USER1"
+log "ok: ACL r: read-only mount as $USER1 reads the device data"
+
+# 5d. Without --allow-other no other user reads, root included.
+expect_fail "Permission denied" "read by root without --allow-other" head -c 1 "$U/m/1000"
+expect_fail "Permission denied" "read by $USER2 without --allow-other" \
+	as "$USER2" head -c 1 "$U/m/1000"
+stop_fuse u-ro TERM
+start_user_fail u-rw-denied "permission denied" --read-write "$U/m"
+! mountpoint -q "$U/m" || die "a mount stays after the failed start"
+
+# 5b. ACL rw: read-write works, fsync works, SIGTERM and fusermount3 -u end it.
+setfacl -m "u:$USER1:rw" "$DEV"
+cp "$DATA_IMG" "$WORK_DIR/before.img"
+drop_caches
+dev_get "$DEV" 0 "$(blockdev --getsize64 "$DEV")" > "$WORK_DIR/before.img"
+gen 4242 12345 "$WORK_DIR/u.data"
+chmod 644 "$WORK_DIR/u.data"
+start_fuse u-rw "$DEV" "$U/m" --read-write
+caps "${FUSE_PID[u-rw]}"
+as "$USER1" dd if="$WORK_DIR/u.data" of="$U/m/200001" conv=notrunc,fsync status=none ||
+	die "write with fsync as $USER1"
+stop_fuse u-rw TERM
+ref_put "$WORK_DIR/before.img" $((0x200001)) "$WORK_DIR/u.data"
+check_dev "$DEV" "$WORK_DIR/before.img" "ACL rw: write as $USER1 reaches the device"
+start_fuse u-rw2 "$DEV" "$U/m" --read-write
+as "$USER1" fusermount3 -u "$U/m"
+wait_exit "${FUSE_PID[u-rw2]}" "$WAIT_TIMEOUT" "ezio-fuse after fusermount3 -u"
+((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after fusermount3 -u"
+log "ok: fusermount3 -u ends the daemon with exit code 0"
+
+# 5c. No ACL: the start fails with a clear error.
+setfacl -x "u:$USER1" "$DEV"
+start_user_fail u-noacl "permission denied" "$U/m"
+
+# 5d. --allow-other needs user_allow_other in /etc/fuse.conf.
+setfacl -m "u:$USER1:rw" "$DEV"
+cp -a /etc/fuse.conf "$WORK_DIR/fuse.conf.orig" 2> /dev/null || : > "$WORK_DIR/fuse.conf.orig"
+UNDO+=("cp '$WORK_DIR/fuse.conf.orig' /etc/fuse.conf")
+sed -i '/^[[:space:]]*user_allow_other/d' /etc/fuse.conf
+start_user_fail u-ao-denied "allow_other" --allow-other "$U/m"
+echo user_allow_other >> /etc/fuse.conf
+start_fuse u-ao "$DEV" "$U/m" --read-write --allow-other
+gen 4343 777 "$WORK_DIR/u2.data"
+chmod 644 "$WORK_DIR/u2.data"
+as "$USER2" head -c 4096 "$U/m/1000" > /dev/null || die "read by $USER2 with --allow-other"
+as "$USER2" dd if="$WORK_DIR/u2.data" of="$U/m/300003" conv=notrunc status=none ||
+	die "write by $USER2 with --allow-other"
+stop_fuse u-ao TERM
+ref_put "$WORK_DIR/before.img" $((0x300003)) "$WORK_DIR/u2.data"
+check_dev "$DEV" "$WORK_DIR/before.img" "--allow-other: $USER2 reads and writes"
+cp "$WORK_DIR/fuse.conf.orig" /etc/fuse.conf
+
+# 5e. A mount point of root fails.
+mkdir -p "$WORK_DIR/rootmnt"
+chmod 755 "$WORK_DIR/rootmnt"
+start_user_fail u-rootmnt "" "$WORK_DIR/rootmnt"
+! mountpoint -q "$WORK_DIR/rootmnt" || die "mounted on a mount point of root"
+log "ok: a mount point of root fails"
+FUSE_PREFIX=()
+EZIO_FUSE_BIN=$ROOT_BIN
 
 log "all CLI checks passed"

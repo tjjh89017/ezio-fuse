@@ -6,7 +6,7 @@
 # seeder to a leecher on 127.0.0.1 through a local opentracker.
 #
 # Usage: transfer.sh SEEDER LEECHER
-#   SEEDER, LEECHER: libtorrent, transmission, qbittorrent or ezio.
+#   SEEDER, LEECHER: libtorrent, transmission, qbittorrent, aria2 or ezio.
 #   A client other than ezio reads or writes the device through ezio-fuse,
 #   read-only on the seeder and read-write on the leecher. EZIO uses the
 #   device directly.
@@ -18,6 +18,12 @@
 #                source must have extents and gaps that do not fill a 4 KiB page
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
+#   ARIA2_ALLOC  --file-allocation of an aria2 leecher (default prealloc)
+#
+# The swarm stays on the runner: the torrent names only the local opentracker,
+# every client has DHT, PEX, LSD, UPnP and NAT-PMP off and binds to 127.0.0.1
+# where it can, and a sampler of `ss` fails the test on any client socket
+# with a peer outside loopback.
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -28,6 +34,7 @@ LEECHER=${2:?usage: transfer.sh SEEDER LEECHER}
 BLOCK_SIZE=${BLOCK_SIZE:-4096}
 IMAGE_MIB=${IMAGE_MIB:-1024}
 TIMEOUT=${TIMEOUT:-900}
+ARIA2_ALLOC=${ARIA2_ALLOC:-prealloc}
 EZIO_SRC=${EZIO_SRC:-}
 EZIO_BIN=${EZIO_BIN:-}
 # The partition name is the torrent name; the files are <name>/<hex offset>.
@@ -43,14 +50,14 @@ log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZ
 
 for c in "$SEEDER" "$LEECHER"; do
 	case $c in
-	libtorrent | transmission | qbittorrent | ezio) ;;
+	libtorrent | transmission | qbittorrent | aria2 | ezio) ;;
 	*) die "unknown client: $c" ;;
 	esac
 done
 [[ $BLOCK_SIZE == 1024 || $BLOCK_SIZE == 4096 ]] || die "BLOCK_SIZE must be 1024 or 4096"
 
 need_root
-need_cmd losetup mkfs.ext4 e2fsck partclone.ext4 opentracker python3 sha256sum mountpoint
+need_cmd losetup mkfs.ext4 e2fsck partclone.ext4 opentracker python3 sha256sum mountpoint ss
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
 [[ -f $EZIO_SRC/utils/partclone_create_torrent.py ]] ||
 	die "EZIO_SRC must point to a checkout of tjjh89017/ezio"
@@ -75,6 +82,11 @@ fi
 if [[ $SEEDER == transmission || $LEECHER == transmission ]]; then
 	need_cmd transmission-daemon
 	transmission-daemon -V 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+fi
+if [[ $SEEDER == aria2 || $LEECHER == aria2 ]]; then
+	need_cmd aria2c
+	aria2c --version 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+	log "aria2 leecher --file-allocation=$ARIA2_ALLOC"
 fi
 if [[ $SEEDER == qbittorrent || $LEECHER == qbittorrent ]]; then
 	need_cmd qbittorrent-nox
@@ -112,14 +124,20 @@ log "partclone offset name width: $widths hex digits"
 python3 "$EZIO_SRC/utils/partclone_create_torrent.py" -p "$PART" -c ezio-fuse-e2e \
 	-t "$TRACKER_URL" -i "$WORK_DIR/pc/torrent.info" -o "$TORRENT"
 cp "$TORRENT" "$LOG_DIR/"
+python3 "$PY" check-torrent "$TORRENT" "$TRACKER_URL"
 subpage=()
 [[ $BLOCK_SIZE == 1024 ]] && subpage=(--require-subpage)
 python3 "$E2E_DIR/verify.py" extents "$TORRENT" "${subpage[@]}" | tee "$LOG_DIR/extents.txt"
 
 INFO_HASH=$(python3 "$PY" info-hash "$TORRENT")
-echo "$INFO_HASH" > "$WORK_DIR/whitelist.txt"
-# Whitelist mode: opentracker accepts only the test info-hash.
-opentracker -i 127.0.0.1 -p "$TRACKER_PORT" -w "$WORK_DIR/whitelist.txt" \
+# Whitelist mode: opentracker accepts only the test info-hash. Started by
+# root, opentracker chroots to -d and runs as nobody, so the whitelist path
+# is inside that directory.
+mkdir -p "$WORK_DIR/tracker"
+echo "$INFO_HASH" > "$WORK_DIR/tracker/whitelist.txt"
+chmod 755 "$WORK_DIR/tracker"
+chmod 644 "$WORK_DIR/tracker/whitelist.txt"
+opentracker -i 127.0.0.1 -p "$TRACKER_PORT" -d "$WORK_DIR/tracker" -w /whitelist.txt \
 	> "$LOG_DIR/tracker.log" 2>&1 &
 TRACKER_PID=$!
 PIDS+=("$TRACKER_PID")
@@ -128,6 +146,8 @@ tracker_up() {
 	(exec 3<> "/dev/tcp/127.0.0.1/$TRACKER_PORT") 2> /dev/null
 }
 wait_until 20 "opentracker listens" tracker_up
+sleep 1
+! grep -q "Can't open accesslist" "$LOG_DIR/tracker.log" || die "opentracker cannot read the whitelist"
 log "opentracker on 127.0.0.1:$TRACKER_PORT, info-hash $INFO_HASH"
 
 # --- 3. Target: random bytes, so that a missing write shows -------------------
@@ -139,7 +159,7 @@ SRC_SHA=$(dev_sha "$SRC_DEV")
 log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 
 # --- Clients -----------------------------------------------------------------
-declare -A CPID=() CKIND=() CEND=()
+declare -A CPID=() CKIND=() CEND=() NWPID=()
 
 # mmap_watch ROLE PID DIR: record the first mapping of a file under DIR.
 mmap_watch() {
@@ -169,6 +189,9 @@ write_transmission_conf() {
   "peer-port": $port,
   "peer-port-random-on-start": false,
   "bind-address-ipv4": "127.0.0.1",
+  "bind-address-ipv6": "::1",
+  "blocklist-enabled": false,
+  "utp-enabled": false,
   "rpc-enabled": true,
   "rpc-port": $rpc,
   "rpc-bind-address": "127.0.0.1",
@@ -196,6 +219,10 @@ Accepted=true
 [BitTorrent]
 Session\Port=$port
 Session\UseRandomPort=false
+Session\InterfaceAddress=127.0.0.1
+Session\IPFilteringEnabled=false
+Session\AddTrackersEnabled=false
+Session\AddTrackersFromURLEnabled=false
 Session\DefaultSavePath=$sp
 Session\TempPathEnabled=false
 Session\AddExtensionToIncompleteFiles=false
@@ -216,6 +243,14 @@ WebUI\CSRFProtection=false
 WebUI\HostHeaderValidation=false
 WebUI\UseUPnP=false
 Connection\UPnP=false
+General\UseRandomPort=false
+
+[Network]
+PortForwardingEnabled=false
+
+[RSS]
+AutoDownloader\EnableProcessing=false
+Session\EnableProcessing=false
 EOF
 }
 
@@ -254,8 +289,27 @@ start_client() {
 		CKIND[$role]=qb
 		CEND[$role]=http://127.0.0.1:$webui
 		;;
+	aria2)
+		local rpc=$((6800 + idx)) alloc=none
+		# The seeder only reads; the leecher takes the mode under test.
+		[[ $seed == seed ]] || alloc=$ARIA2_ALLOC
+		# --check-integrity: the files exist with no control file; aria2
+		# hashes them instead of refusing to start. --seed-ratio=0.0: seed
+		# until stopped.
+		aria2c --enable-rpc --rpc-listen-port="$rpc" --rpc-listen-all=false \
+			--dir="$target" --listen-port="$port" --interface=127.0.0.1 --disable-ipv6=true \
+			--enable-dht=false --enable-dht6=false --bt-enable-lpd=false \
+			--enable-peer-exchange=false --bt-tracker-interval=5 \
+			--check-integrity=true --seed-ratio=0.0 --file-allocation="$alloc" \
+			--console-log-level=notice --summary-interval=10 \
+			--log="$dir/aria2.log" --log-level=info \
+			"$TORRENT" < /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]=a2
+		CEND[$role]=http://127.0.0.1:$rpc/jsonrpc
+		;;
 	ezio)
-		local addr=127.0.0.1:$((50050 + idx))
+		local addr=127.0.0.1:$((50060 + idx))
 		"$EZIO_BIN" --listen "$addr" --port "$port" --allow-multiple-connections-per-ip \
 			< /dev/null > "$log" 2>&1 &
 		pid=$!
@@ -265,6 +319,10 @@ start_client() {
 	esac
 	CPID[$role]=$pid
 	PIDS+=("$pid")
+	python3 -u "$PY" netwatch "$LOG_DIR/net-outside-$role.txt" "$pid" \
+		> "$LOG_DIR/netwatch-$role.txt" 2>&1 &
+	NWPID[$role]=$!
+	PIDS+=("$!")
 	if [[ $kind != ezio ]]; then
 		mmap_watch "$role" "$pid" "$target" &
 		PIDS+=("$!")
@@ -303,6 +361,14 @@ wait_client() {
 
 stop_client() {
 	local role=$1
+	kill -TERM "${NWPID[$role]}"
+	wait_exit "${NWPID[$role]}" 30 "netwatch of the $role"
+	cat "$LOG_DIR/netwatch-$role.txt"
+	if [[ -s $LOG_DIR/net-outside-$role.txt ]]; then
+		head -n 5 "$LOG_DIR/net-outside-$role.txt"
+		die "the $role client had a socket with a peer outside loopback"
+	fi
+	log "ok: the $role client used loopback only"
 	log "stop the $role client"
 	if [[ ${CKIND[$role]} == ezio ]]; then
 		python3 "$PY" ezio-shutdown "${CEND[$role]}"
@@ -334,6 +400,11 @@ else
 fi
 wait_client leecher
 log "download took $((SECONDS - t0)) s"
+if [[ $LEECHER != ezio ]]; then
+	python3 "$E2E_DIR/verify.py" sizes "$TORRENT" "$WORK_DIR/leech/$PART" \
+		"$(blockdev --getsize64 "$TGT_DEV")" | tee -a "$LOG_DIR/extents.txt"
+	log "files of the leecher ($LEECHER) beside the mount: $(find "$WORK_DIR/leech" -mindepth 1 -maxdepth 1 -printf "%f ")"
+fi
 
 # --- 6. Stop: clients first, then ezio-fuse by SIGTERM -------------------------
 log "=== 6. stop"

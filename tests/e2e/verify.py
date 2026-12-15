@@ -6,6 +6,8 @@ verify.py extents TORRENT [--require-subpage]
     print the name width, the extent count, the bytes of the torrent and
     the count of extents and gaps that do not fill whole 4 KiB pages;
     --require-subpage fails when one of these counts is zero
+verify.py sizes TORRENT MOUNT DEVICE_SIZE
+    count the files on MOUNT by size, to see if a client truncates them
 verify.py compare TORRENT SOURCE TARGET BEFORE
     every extent of TORRENT is equal on SOURCE and TARGET, and every byte
     outside the extents is equal on TARGET and BEFORE (TARGET before the
@@ -106,6 +108,21 @@ def cmd_extents(torrent, require_subpage=False):
         sys.exit('the source does not prove the sub-page case: need both counts above zero')
 
 
+def cmd_sizes(torrent, mount, size):
+    """Count the files on MOUNT by size: the extent length, the default size
+    (to the device end) or another size."""
+    _, ext, widths = extents(torrent)
+    width = max(widths)
+    count = {'exact': 0, 'default': 0, 'other': 0}
+    for off, length in ext:
+        st = os.stat(os.path.join(mount, '%0*x' % (width, off))).st_size
+        key = 'exact' if st == length else 'default' if st == int(size) - off else 'other'
+        count[key] += 1
+    print('sizes of the %d files on the mount: %d the extent length, %d the default '
+          '(to the device end), %d other' % (len(ext), count['exact'], count['default'],
+                                             count['other']))
+
+
 def bad_bytes(fa, fb, off, end, limit=1 << 16):
     """Differing bytes in [off, min(end, off+limit))."""
     n = min(end, off + limit) - off
@@ -167,6 +184,8 @@ def cmd_compare(torrent, source, target, before):
 if __name__ == '__main__':
     if sys.argv[1] == 'extents':
         cmd_extents(sys.argv[2], '--require-subpage' in sys.argv[3:])
+    elif sys.argv[1] == 'sizes':
+        cmd_sizes(*sys.argv[2:5])
     elif sys.argv[1] == 'compare':
         cmd_compare(*sys.argv[2:6])
     else:

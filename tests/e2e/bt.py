@@ -14,12 +14,18 @@ bt.py ezio-shutdown ADDR
     EZIO over gRPC; needs the ezio_pb2 modules on PYTHONPATH
 bt.py wait CLIENT ENDPOINT TIMEOUT LABEL
     wait until the torrent is complete: CLIENT is lt (ENDPOINT is the
-    status file), tr (RPC URL), qb (WebUI URL) or ezio (gRPC address)
+    status file), tr (RPC URL), qb (WebUI URL), a2 (aria2 JSON-RPC URL)
+    or ezio (gRPC address)
 bt.py ping CLIENT ENDPOINT
-    exit 0 when the RPC of tr, qb or ezio answers
+    exit 0 when the RPC of tr, qb, a2 or ezio answers
 bt.py qb-info WEBUI_URL
     print the qBittorrent and libtorrent versions and the disk I/O type
 bt.py info-hash TORRENT
+bt.py check-torrent TORRENT TRACKER_URL
+    the torrent names TRACKER_URL as its only tracker
+bt.py netwatch OUT PID...
+    sample `ss -tunap` every 0.5 s until SIGTERM; write each socket of the
+    PIDs with a peer address outside loopback to OUT; print the sample count
 """
 import base64
 import json
@@ -52,8 +58,9 @@ def lt_run(torrent, save_path, port, status_file):
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
-    ses = lt.session({
+    settings = {
         'listen_interfaces': '127.0.0.1:%d' % int(port),
+        'outgoing_interfaces': '127.0.0.1',
         'enable_dht': False,
         'enable_lsd': False,
         'enable_upnp': False,
@@ -62,7 +69,13 @@ def lt_run(torrent, save_path, port, status_file):
         'allow_multiple_connections_per_ip': True,
         'alert_mask': alert_mask(lt),
         'user_agent': 'ezio-fuse-e2e',
-    })
+    }
+    # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
+    try:
+        ses = lt.session(settings, 0)
+        print('session without default plugins: PEX off', flush=True)
+    except TypeError as e:
+        sys.exit('libtorrent session(settings, flags) is missing, PEX stays on: %s' % e)
     atp = lt.add_torrent_params()
     atp.ti = lt.torrent_info(torrent)
     atp.save_path = save_path
@@ -167,6 +180,34 @@ def tr_status(url):
     return done, t['percentDone'], json.dumps(t)
 
 
+# --- aria2 -------------------------------------------------------------------
+
+def a2_rpc(url, method, *params):
+    body = json.dumps({'jsonrpc': '2.0', 'id': 'e2e', 'method': method,
+                       'params': list(params)}).encode()
+    out = json.loads(http(url, body, {'Content-Type': 'application/json'}))
+    if 'error' in out:
+        raise RuntimeError('aria2 %s: %s' % (method, out['error']))
+    return out['result']
+
+
+A2_KEYS = ['gid', 'status', 'completedLength', 'totalLength', 'verifiedLength',
+           'seeder', 'numSeeders', 'connections', 'errorCode', 'errorMessage', 'dir']
+
+
+def a2_status(url):
+    for t in a2_rpc(url, 'aria2.tellStopped', 0, 10, A2_KEYS):
+        if t['status'] == 'error':
+            raise RuntimeError('aria2 error %s: %s' % (t.get('errorCode'), t.get('errorMessage')))
+    act = a2_rpc(url, 'aria2.tellActive', A2_KEYS)
+    if len(act) != 1:
+        return None, 'downloads: %d' % len(act), ''
+    t = act[0]
+    total = int(t['totalLength'])
+    done = total > 0 and int(t['completedLength']) == total and t.get('seeder') == 'true'
+    return done, int(t['completedLength']) / max(total, 1), json.dumps(t)
+
+
 # --- qBittorrent -----------------------------------------------------------
 
 def qb_add(url, torrent, save_path):
@@ -263,7 +304,8 @@ def ezio_status(addr):
 
 # --- wait --------------------------------------------------------------------
 
-STATUS = {'lt': lt_status, 'tr': tr_status, 'qb': qb_status, 'ezio': ezio_status}
+STATUS = {'lt': lt_status, 'tr': tr_status, 'qb': qb_status, 'ezio': ezio_status,
+          'a2': a2_status}
 
 
 def wait(client, endpoint, timeout, label):
@@ -294,6 +336,8 @@ def ping(client, endpoint):
             tr_rpc(endpoint, 'session-get')
         elif client == 'qb':
             http(endpoint + '/api/v2/app/version', timeout=5)
+        elif client == 'a2':
+            a2_rpc(endpoint, 'aria2.getVersion')
         elif client == 'ezio':
             import ezio_pb2
             ezio_stub(endpoint).GetTorrentStatus(ezio_pb2.UpdateRequest(), timeout=5)
@@ -329,6 +373,61 @@ def info_hash(torrent):
     print(hashlib.sha1(data[i:j]).hexdigest())
 
 
+def check_torrent(torrent, url):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from verify import bdecode
+    with open(torrent, 'rb') as f:
+        meta, _ = bdecode(f.read())
+    urls = set()
+    if b'announce' in meta:
+        urls.add(meta[b'announce'].decode())
+    for tier in meta.get(b'announce-list', []):
+        urls.update(u.decode() for u in tier)
+    for key in (b'url-list', b'httpseeds', b'nodes'):
+        if key in meta:
+            sys.exit('torrent has %s: %r' % (key.decode(), meta[key]))
+    if urls != {url}:
+        sys.exit('torrent trackers %s, expected only %s' % (sorted(urls), url))
+    print('torrent tracker: %s only; private flag: %s' % (
+        url, meta[b'info'].get(b'private', 0)))
+
+
+def loopback(host):
+    host = host.strip('[]').split('%')[0]
+    if host in ('*', '0.0.0.0', '::', '::1'):
+        return True
+    if host.startswith('::ffff:'):
+        host = host[7:]
+    return host.startswith('127.')
+
+
+def netwatch(out, *pids):
+    import re
+    import subprocess
+    pids = set(pids)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    samples = bad = 0
+    with open(out, 'w') as f:
+        while not stop:
+            text = subprocess.run(['ss', '-tunapH'], capture_output=True, text=True).stdout
+            samples += 1
+            for line in text.splitlines():
+                procs = set(re.findall(r'pid=(\d+)', line))
+                if not procs & pids:
+                    continue
+                cols = line.split()
+                if len(cols) < 6:
+                    continue
+                peer = cols[5].rsplit(':', 1)[0]
+                if not loopback(peer):
+                    bad += 1
+                    f.write(line + '\n')
+                    f.flush()
+            time.sleep(0.5)
+    print('netwatch: %d samples, %d sockets outside loopback' % (samples, bad))
+
+
 def main():
     cmd, a = sys.argv[1], sys.argv[2:]
     if cmd == 'lt-run':
@@ -347,6 +446,10 @@ def main():
         ping(a[0], a[1])
     elif cmd == 'qb-info':
         qb_info(a[0])
+    elif cmd == 'check-torrent':
+        check_torrent(*a)
+    elif cmd == 'netwatch':
+        netwatch(*a)
     elif cmd == 'info-hash':
         info_hash(a[0])
     else:
