@@ -69,6 +69,8 @@ jobs:
           git fetch -q --depth=1 origin main
           git checkout FETCH_HEAD -- cmd internal go.mod go.sum
           git log --oneline -1 FETCH_HEAD
+          # The build refuses a dirty tree.
+          git -c user.name=ci -c user.email=ci@localhost commit -q -m "daemon of main"
       - name: Plan the run time
         id: plan
         env:
@@ -120,6 +122,8 @@ jobs:
           git fetch -q --depth=1 origin main
           git checkout FETCH_HEAD -- cmd internal go.mod go.sum
           git log --oneline -1 FETCH_HEAD
+          # The build refuses a dirty tree.
+          git -c user.name=ci -c user.email=ci@localhost commit -q -m "daemon of main"
       - uses: ./.github/actions/test
         with:
           go-version: ${{ env.GO_VERSION }}
