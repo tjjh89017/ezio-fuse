@@ -37,11 +37,28 @@ while True:
         f.read(rng.randrange(1, 1 << 20))' "$1" "$ROUND_SEED" "$SIZE"
 }
 
+# users: the processes with a file or a directory on the mount.
+users() {
+	local p f
+	for p in /proc/[0-9]*; do
+		for f in "$p"/cwd "$p"/fd/*; do
+			if [[ $(readlink "$f" 2> /dev/null) == "$M"/* ]]; then
+				echo "  ${p#/proc/} $(tr '\0' ' ' < "$p/cmdline" 2> /dev/null) -> $(readlink "$f")"
+				break
+			fi
+		done
+	done
+}
+
 # stop METHOD: one stop request.
 stop() {
 	case $1 in
 	TERM | INT) kill "-$1" "$daemon" ;;
-	fusermount) fusermount3 -u "$M" || log "fusermount3 -u exits with $?" ;;
+	fusermount)
+		fusermount3 -u "$M" && return 0
+		log "fusermount3 -u exits with $?; users of the mount:"
+		users
+		;;
 	esac
 }
 
@@ -55,7 +72,7 @@ while stress_next; do
 		# The model of the client starts from the device content.
 		dd if="$DEV" of="$WORK_DIR/model.img" bs=1M status=none
 		start_fuse "$name" "$DEV" "$M" --rw > /dev/null
-		setsid python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/model.img" "$SIZE" 0 \
+		STRESS_DEVICE=$DEV setsid python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/model.img" "$SIZE" 0 \
 			"$ROUND_SEED" 3 2 > "$WORK_DIR/client.txt" 2>&1 &
 	else
 		start_fuse "$name" "$DEV" "$M" --ro > /dev/null
@@ -67,7 +84,9 @@ while stress_next; do
 	log "mode $( ((mode)) && echo rw || echo ro), stop by $method, client $( ((kill_client)) && echo killed || echo running)"
 	sleep "0.$((ROUND_SEED % 9 + 1))"
 	if ((kill_client)); then
-		kill -KILL -- "-$client" 2> /dev/null || true
+		kill -KILL -- "-$client" || log "no process group $client"
+		sleep 0.2
+		pgrep -a -g "$client" || true
 	fi
 	stop "$method"
 	# The read-only client runs until killed; a read-write client ends in 3 s.

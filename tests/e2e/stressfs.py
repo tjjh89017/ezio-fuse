@@ -16,6 +16,14 @@ The extents do not overlap. Their offsets are aligned to 1, 512, 1024 or
 unlinks and reopens files in a random order. Every read is a full read up to
 the size from stat, so a short reply of the daemon fails. The main process
 drops the page cache at random times.
+
+A byte that was not written in this life of the file (since its create),
+or that a truncate cut off and a later truncate or write made visible
+again, holds the old device data. The kernel page cache may show it as 0,
+because it zeroes the tail of a page beyond the end of the file; a read
+may give either the device byte or 0 there, and nothing else. Every
+written byte must read exactly. STRESS_DEVICE names the device, so that a
+failure shows the device bytes too.
 """
 import collections
 import errno
@@ -62,6 +70,8 @@ class Extent:
         self.exists = False
         self.size = 0
         self.fd = None
+        # 1 for each byte written in this life and not cut off since.
+        self.written = bytearray(length)
         # The last operations, printed with a failure.
         self.history = collections.deque(maxlen=12)
 
@@ -91,6 +101,9 @@ class Worker:
         self.rng = rng
         self.ops = 0
         self.bytes = 0
+        self.zeros = 0
+        self.device = os.environ.get('STRESS_DEVICE')
+        self.offset = 0
 
     def fail(self, extent, what):
         raise Failure('worker %d, operation %d, %s: %s\n  last operations: %s'
@@ -111,6 +124,27 @@ class Worker:
         if size != e.size:
             self.fail(e, 'size from stat is %d, model %d' % (size, e.size))
 
+    def verify(self, e, start, data, what):
+        expect = e.model[start:start + len(data)]
+        if data == expect:
+            return
+        for i in range(len(data)):
+            if data[i] == expect[i]:
+                continue
+            if data[i] == 0 and not e.written[start + i]:
+                self.zeros += 1
+                continue
+            at = start + i
+            device = '?'
+            if self.device:
+                with open(self.device, 'rb') as dev:
+                    device = os.pread(dev.fileno(), 16, self.offset + e.off + at).hex()
+            self.fail(e, '%s: byte %d (device offset %d) differs, %s in this life of the file; '
+                      'expected %s, read %s, device %s'
+                      % (what, at, self.offset + e.off + at,
+                         'written' if e.written[at] else 'not written', bytes(e.model[at:at + 16]).hex(),
+                         bytes(data[i:i + 16]).hex(), device))
+
     def check_read(self, e):
         fd = os.open(e.path(self.rng), os.O_RDONLY)
         try:
@@ -120,12 +154,7 @@ class Worker:
         self.bytes += len(data)
         if len(data) != e.size:
             self.fail(e, 'full read gives %d bytes, size %d (short read)' % (len(data), e.size))
-        if data != bytes(e.model[:e.size]):
-            wrong = [i for i in range(e.size) if data[i] != e.model[i]]
-            zeros = sum(1 for i in wrong if data[i] == 0)
-            self.fail(e, 'full read differs in %d bytes from %d to %d (%d of them read as 0); '
-                      'device offset of the first %d'
-                      % (len(wrong), wrong[0], wrong[-1], zeros, e.off + wrong[0]))
+        self.verify(e, 0, data, 'full read')
         self.check_size(e)
 
     def step(self, op, e):
@@ -140,6 +169,7 @@ class Worker:
             e.fd = fd
             if not e.exists:
                 e.exists, e.size = True, 0
+                e.written = bytearray(e.length)
             self.check_size(e)
         elif op == 'truncate':
             size = rng.randrange(0, e.length + 1)
@@ -148,6 +178,7 @@ class Worker:
             else:
                 os.truncate(e.path(rng), size)
             e.size = size
+            e.written[size:] = bytes(e.length - size)
             self.check_size(e)
         elif op == 'pwrite':
             off = rng.randrange(0, e.length)
@@ -158,6 +189,7 @@ class Worker:
             while done < n:
                 done += os.pwrite(fd, data[done:], off + done)
             e.model[off:off + n] = data
+            e.written[off:off + n] = b'\x01' * n
             e.size = max(e.size, off + n)
             self.bytes += n
             self.detail = ' [%d,%d)' % (off, off + n)
@@ -175,8 +207,7 @@ class Worker:
                     if not more:
                         self.fail(e, 'pread of %d at %d stops at %d bytes, size %d' % (n, off, len(got), e.size))
                     got += more
-                if got != bytes(e.model[off:off + n]):
-                    self.fail(e, 'pread of %d at %d differs' % (n, off))
+                self.verify(e, off, got, 'pread of %d at %d' % (n, off))
                 self.bytes += n
         elif op == 'mmap':
             if e.size:
@@ -189,9 +220,10 @@ class Worker:
                         m[off:off + n] = data
                         m.flush()
                         e.model[off:off + n] = data
+                        e.written[off:off + n] = b'\x01' * n
                         self.detail = ' write [%d,%d)' % (off, off + n)
-                    elif m[off:off + n] != bytes(e.model[off:off + n]):
-                        self.fail(e, 'mapped read of %d at %d differs' % (n, off))
+                    else:
+                        self.verify(e, off, m[off:off + n], 'mapped read of %d at %d' % (n, off))
                 self.bytes += n
         elif op == 'fsync':
             os.fsync(self.open(e))
@@ -248,6 +280,7 @@ def run(mnt, image, served, offset, seed, seconds, workers):
             if pid == 0:
                 os.close(results[0])
                 worker = Worker(number, own, random.Random(seed * 1000 + number))
+                worker.offset = offset
                 code = 0
                 try:
                     worker.run(deadline)
@@ -257,7 +290,7 @@ def run(mnt, image, served, offset, seed, seconds, workers):
                 except Failure as failure:
                     print('FAIL: %s' % failure, flush=True)
                     code = 1
-                os.write(results[1], b'%d %d\n' % (worker.ops, worker.bytes))
+                os.write(results[1], b'%d %d %d\n' % (worker.ops, worker.bytes, worker.zeros))
                 os._exit(code)
             children[pid] = number
     os.close(results[1])
@@ -279,13 +312,15 @@ def run(mnt, image, served, offset, seed, seconds, workers):
             failed = True
             for other in children:
                 os.kill(other, signal.SIGKILL)
-    ops = data = 0
+    ops = data = zeros = 0
     with os.fdopen(results[0]) as f:
         for line in f:
-            o, b = line.split()
+            o, b, z = line.split()
             ops += int(o)
             data += int(b)
-    print('ops %d bytes %d cache drops %d' % (ops, data, drops), flush=True)
+            zeros += int(z)
+    print('ops %d bytes %d cache drops %d, unwritten bytes read as 0: %d' % (ops, data, drops, zeros),
+          flush=True)
     sys.exit(1 if failed else 0)
 
 

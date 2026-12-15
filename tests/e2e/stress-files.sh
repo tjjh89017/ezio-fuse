@@ -41,7 +41,7 @@ while stress_next; do
 	start_fuse "f$STRESS_ROUND" "$DEV" "$M" "${args[@]}"
 	log "--offset $offset"
 	rc=0
-	python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
+	STRESS_DEVICE=$DEV python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
 		"$ROUND_SEED" "$ROUND_SECONDS" "$WORKERS" | tee "$WORK_DIR/round.txt" || rc=$?
 	read -r _ ops _ bytes _ < <(grep '^ops ' "$WORK_DIR/round.txt" || echo "ops 0 bytes 0")
 	stress_count "$ops" "$bytes"
