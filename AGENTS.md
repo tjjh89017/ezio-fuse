@@ -114,3 +114,8 @@ CI runs `make test` as root with `CI` set, so the mounted tests in
 also runs golangci-lint, builds the release binaries, and runs the
 end-to-end tests in `tests/e2e` on loop devices, with a seeder and a leecher
 for each pair of clients.
+
+The workflow Stress (`.github/workflows/stress.yml`, not required) repeats
+random rounds of the Go tests, file operations, copy tools, mount cycles and
+transfers to find rare races, hangs and leaks. It runs each Saturday; start
+it by hand with `gh workflow run stress.yml -f minutes=60`.

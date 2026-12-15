@@ -3,7 +3,7 @@ description: 'Run an end-to-end test of ezio-fuse on loop devices'
 
 inputs:
   suite:
-    description: 'cli, fileops, transfer or http'
+    description: 'cli, fileops, transfer or http; or a stress job: stress-files, stress-tools, stress-life or stress-bt'
     required: true
   arch:
     description: 'Architecture of the ezio-fuse build artifact'
@@ -35,6 +35,14 @@ inputs:
   logs-name:
     description: 'Name of the log artifact'
     required: true
+  minutes:
+    description: 'stress: run time'
+    required: false
+    default: '30'
+  seed:
+    description: 'stress: base seed; empty for a random one'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -67,8 +75,10 @@ runs:
           cli) pkgs+=(acl libcap2-bin) ;;
           fileops) pkgs+=(fio rsync) ;;
           http) pkgs+=(wget curl aria2) ;;
+          stress-tools) pkgs+=(rsync) ;;
+          stress-bt) SEEDER=libtorrent LEECHER="qbittorrent transmission" ;;
         esac
-        if [ "$SUITE" = transfer ]; then
+        if [ "$SUITE" = transfer ] || [ "$SUITE" = stress-bt ]; then
           pkgs+=(partclone opentracker python3-libtorrent fdisk)
           case " $SEEDER $LEECHER " in *" transmission "*)
             pkgs+=(transmission-daemon) ;; esac
@@ -98,7 +108,7 @@ runs:
 
     # The torrent maker of Clonezilla and the EZIO peer come from EZIO master.
     - name: Check out EZIO
-      if: inputs.suite == 'transfer'
+      if: inputs.suite == 'transfer' || inputs.suite == 'stress-bt'
       uses: actions/checkout@v7
       with:
         repository: tjjh89017/ezio
@@ -144,6 +154,8 @@ runs:
         BLOCK_SIZE: ${{ inputs.block-size }}
         CLIENT_OPTION: ${{ inputs.option }}
         IMAGE: ${{ inputs.image }}
+        MINUTES: ${{ inputs.minutes }}
+        SEED: ${{ inputs.seed }}
       run: |
         set -euo pipefail
         bin=$(find "$RUNNER_TEMP/dist" -name 'ezio-fuse-linux-*' -type f | head -n 1)
@@ -181,6 +193,13 @@ runs:
             sudo env "${vars[@]}" bash tests/e2e/rsync.sh ;;
           transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
           http) sudo env "${vars[@]}" bash tests/e2e/http.sh ;;
+          stress-*)
+            # A round may run past the end by up to 10 min (one mount of
+            # stress-files, one transfer). After that the watchdog prints
+            # where the daemons wait and their goroutines.
+            WATCH_PATTERN="^[^ ]*/ezio-fuse-linux-[^ /]*( |\$)" bash .github/scripts/watchdog.sh \
+              $((MINUTES * 60 + 900)) env "${vars[@]}" "MINUTES=$MINUTES" "SEED=$SEED" \
+              bash "tests/e2e/$SUITE.sh" ;;
           *) echo "unknown suite: $SUITE"; exit 1 ;;
         esac
 
@@ -192,7 +211,7 @@ runs:
         if compgen -G "$dir/*.out" > /dev/null; then
           {
             echo '```'
-            grep -h -E 'FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
+            grep -h -E 'STRESS|repeat:|FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
             echo '```'
             if [ -s "$dir/skips.txt" ]; then
               echo "Skipped for a missing option:"
