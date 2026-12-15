@@ -8,6 +8,14 @@ inputs:
   arch:
     description: 'Architecture of the runner, for the artifact name'
     required: true
+  target:
+    description: 'make target: test (with a coverage profile) or test-deadlock'
+    required: false
+    default: 'test'
+  limit:
+    description: 'Seconds before the watchdog prints the hang diagnostics and ends the tests'
+    required: false
+    default: '240'
 
 runs:
   using: 'composite'
@@ -38,15 +46,20 @@ runs:
     - name: Test
       shell: bash
       # A hung test prints where it waits, and its FUSE connections are
-      # aborted, before the job limit ends it without a trace.
+      # aborted, before the job limit ends it without a trace. The go test
+      # timeout of the deadlock passes is set past the watchdog for that.
+      env:
+        TARGET: ${{ inputs.target }}
+        LIMIT: ${{ inputs.limit }}
       run: |
-        bash .github/scripts/watchdog.sh 240 \
+        bash .github/scripts/watchdog.sh "$LIMIT" \
           env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
           "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
-          "GOMODCACHE=$(go env GOMODCACHE)" make test
+          "GOMODCACHE=$(go env GOMODCACHE)" \
+          "DEADLOCK_TIMEOUT=15m" make "$TARGET"
 
     - name: Upload the coverage profile
-      if: always()
+      if: always() && inputs.target == 'test'
       uses: actions/upload-artifact@v7
       with:
         name: cover-unit-${{ inputs.arch }}

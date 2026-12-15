@@ -52,6 +52,44 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           arch: ${{ matrix.arch }}
 
+  # The file system tests under GC and scheduler stress, to find a hang in
+  # a mount and its user in one process. Same setup and hang diagnostics as
+  # the Test job.
+  deadlock:
+    name: Deadlock test (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          arch: ${{ matrix.arch }}
+          target: test-deadlock
+          limit: '480'
+
+  # One stable check the ruleset can require for every deadlock test cell.
+  deadlock-required:
+    name: Deadlock test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: deadlock
+    if: always()
+    steps:
+      - name: All deadlock test cells passed
+        env:
+          RESULT: ${{ needs.deadlock.result }}
+        run: |
+          echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
+          echo "deadlock: $RESULT"
+          [ "$RESULT" = "success" ]
+
   # One stable check the ruleset can require for every test cell.
   test-required:
     name: Test
@@ -75,6 +113,7 @@ jobs:
     needs:
       - lint
       - test-required
+      - deadlock-required
     strategy:
       matrix:
         arch: [amd64, arm64]
