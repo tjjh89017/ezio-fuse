@@ -19,7 +19,9 @@
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
 #   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
-#                or disk_write_mode of a libtorrent leecher (default: library)
+#                disk_write_mode of a libtorrent leecher (default: library),
+#                or part-files: a Transmission or qBittorrent leecher with
+#                partial file names on must fail and change no byte
 #
 # The swarm stays on the runner: the torrent names only the local opentracker,
 # every client has DHT, PEX, LSD, UPnP and NAT-PMP off and binds to 127.0.0.1
@@ -38,6 +40,13 @@ TIMEOUT=${TIMEOUT:-900}
 CLIENT_OPTION=${CLIENT_OPTION:-}
 ARIA2_ALLOC=prealloc
 LT_WRITE_MODE=
+PART_FILES=0
+if [[ $CLIENT_OPTION == part-files ]]; then
+	[[ $LEECHER == transmission || $LEECHER == qbittorrent ]] ||
+		die "part-files is for a Transmission or qBittorrent leecher"
+	PART_FILES=1
+	CLIENT_OPTION=
+fi
 case $LEECHER in
 aria2) ARIA2_ALLOC=${CLIENT_OPTION:-prealloc} ;;
 libtorrent) LT_WRITE_MODE=$CLIENT_OPTION ;;
@@ -186,14 +195,19 @@ mmap_watch() {
 	rm -f "$LOG_DIR/mmap-$role.txt"
 }
 
+# partial_names SEED: true for a leecher of the part-files case.
+partial_names() {
+	if [[ $1 != seed && $PART_FILES == 1 ]]; then echo true; else echo false; fi
+}
+
 write_transmission_conf() {
-	local dir=$1 rpc=$2 port=$3 sp=$4
+	local dir=$1 rpc=$2 port=$3 sp=$4 partial=${5:-false}
 	mkdir -p "$dir"
 	cat > "$dir/settings.json" << EOF
 {
   "download-dir": "$sp",
   "incomplete-dir-enabled": false,
-  "rename-partial-files": false,
+  "rename-partial-files": $partial,
   "torrent-added-verify-mode": "full",
   "preallocation": 0,
   "dht-enabled": false,
@@ -222,7 +236,7 @@ EOF
 }
 
 write_qbittorrent_conf() {
-	local dir=$1 webui=$2 port=$3 sp=$4
+	local dir=$1 webui=$2 port=$3 sp=$4 partial=${5:-false}
 	mkdir -p "$dir/qBittorrent/config"
 	cat > "$dir/qBittorrent/config/qBittorrent.conf" << EOF
 [LegalNotice]
@@ -237,7 +251,7 @@ Session\AddTrackersEnabled=false
 Session\AddTrackersFromURLEnabled=false
 Session\DefaultSavePath=$sp
 Session\TempPathEnabled=false
-Session\AddExtensionToIncompleteFiles=false
+Session\AddExtensionToIncompleteFiles=$partial
 Session\Preallocation=false
 Session\DHTEnabled=false
 Session\LSDEnabled=false
@@ -295,7 +309,7 @@ start_client() {
 			UNDO+=("cp '$WORK_DIR/hosts.orig' /etc/hosts")
 			printf '127.0.0.1 ip4.transmissionbt.com\n::1 ip6.transmissionbt.com\n' >> /etc/hosts
 		fi
-		write_transmission_conf "$dir" "$rpc" "$port" "$target"
+		write_transmission_conf "$dir" "$rpc" "$port" "$target" "$(partial_names "$seed")"
 		transmission-daemon -f -g "$dir" < /dev/null > "$log" 2>&1 &
 		pid=$!
 		CKIND[$role]="tr"
@@ -303,7 +317,7 @@ start_client() {
 		;;
 	qbittorrent)
 		local webui=$((8180 + idx)) extra=()
-		write_qbittorrent_conf "$dir" "$webui" "$port" "$target"
+		write_qbittorrent_conf "$dir" "$webui" "$port" "$target" "$(partial_names "$seed")"
 		# qBittorrent 5 asks for this flag; version 4 reads the config key.
 		if qbittorrent-nox --help 2>&1 | grep -q -- --confirm-legal-notice; then
 			extra=(--confirm-legal-notice)
@@ -385,7 +399,7 @@ start_client() {
 wait_client() {
 	local role=$1 other=()
 	[[ -n ${2:-} ]] && other=("${CKIND[$2]}" "${CEND[$2]}")
-	python3 -u "$PY" wait "${CKIND[$role]}" "${CEND[$role]}" "$TIMEOUT" "$role" "${other[@]}" |
+	python3 -u "$PY" wait "${CKIND[$role]}" "${CEND[$role]}" "$TIMEOUT" "$role" "${other[@]}" 2>&1 |
 		tee "$LOG_DIR/wait-$role.txt"
 }
 
@@ -430,9 +444,21 @@ else
 	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --rw
 	start_client leecher "$LEECHER" 2 "$WORK_DIR/leech" leech
 fi
-wait_client leecher seeder
+if ((PART_FILES)); then
+	TIMEOUT=120
+	if wait_client leecher seeder; then
+		fail "the $LEECHER leecher completed with partial file names"
+	elif grep -q 'timeout after' "$LOG_DIR/wait-leecher.txt"; then
+		fail "the $LEECHER leecher with partial file names reports no error"
+	else
+		log "ok: the $LEECHER leecher with partial file names stops with an error"
+	fi
+	grep -a 'create refused' "$LOG_DIR/fuse-leecher.log" | sed 's/\x1b\[[0-9;]*m//g' | head -n 3 || true
+else
+	wait_client leecher seeder
+fi
 log "download took $((SECONDS - t0)) s"
-if [[ $LEECHER != ezio ]]; then
+if [[ $LEECHER != ezio ]] && ((!PART_FILES)); then
 	python3 "$E2E_DIR/verify.py" sizes "$TORRENT" "$WORK_DIR/leech/$PART" |
 		tee -a "$LOG_DIR/extents.txt"
 	log "files of the leecher ($LEECHER) beside the mount: $(find "$WORK_DIR/leech" -mindepth 1 -maxdepth 1 -printf "%f ")"
@@ -455,6 +481,12 @@ for role in seeder leecher; do
 		log "storage of the $role ($kind): no mmap of files on the mount seen (pread/pwrite)"
 	fi
 done
+
+if ((PART_FILES)); then
+	check_dev "$TGT_DEV" "$WORK_DIR/tgt.before" "partial file names: the target is unchanged"
+	log "partial file name checks done"
+	exit 0
+fi
 
 # --- 7. Verify ---------------------------------------------------------------
 log "=== 7. verify"
