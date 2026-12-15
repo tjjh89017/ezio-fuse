@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/rs/zerolog"
 
 	"github.com/tjjh89017/ezio-fuse/internal/blockdev"
@@ -146,6 +145,10 @@ func parseArgs(args []string) (commandLine, error) {
 // serve mounts the device and blocks until the mount ends. It returns
 // exitOK only when the mount, the unmount and the final sync succeeded.
 func serve(line commandLine, logger zerolog.Logger) int {
+	// Catch the signals before the mount: a signal that arrives during the
+	// mount unmounts right after it, instead of killing the daemon.
+	stop := &shutdown{signals: catchSignals(), logger: logger}
+
 	device, err := blockdev.Open(line.device, line.readWrite)
 	if err != nil {
 		if errors.Is(err, syscall.EBUSY) {
@@ -173,11 +176,16 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		Str("mountpoint", line.mountpoint).
 		Msg("mounted")
 
-	waitUnmount(server, logger)
+	done := make(chan struct{})
+	go func() {
+		server.Wait()
+		close(done)
+	}()
+	stop.waitUnmount(done, server.Unmount)
 
 	code := exitOK
 	// The final sync also reports an error that a client fsync took first.
-	if err := device.Sync(); err != nil {
+	if err := stop.sync(device.Sync); err != nil {
 		logger.Error().Err(err).Msg("final device sync failed: data may be lost")
 		code = exitError
 	}
@@ -191,32 +199,63 @@ func serve(line commandLine, logger zerolog.Logger) int {
 	return code
 }
 
-// waitUnmount returns when the mount is gone: after SIGINT or SIGTERM, or
-// after an external umount. A busy mount stays served, and a later signal
-// tries again.
-func waitUnmount(server *fuse.Server, logger zerolog.Logger) {
-	done := make(chan struct{})
-	go func() {
-		server.Wait()
-		close(done)
-	}()
-
+// catchSignals catches SIGINT, SIGTERM and SIGHUP until the process ends, so
+// that no signal can skip the unmount and the final sync.
+func catchSignals() <-chan os.Signal {
+	// A log write to a closed pipe (ezio-fuse 2>&1 | tee) raises SIGPIPE,
+	// which would kill the daemon before the sync.
+	signal.Ignore(syscall.SIGPIPE)
+	wanted := []os.Signal{syscall.SIGTERM}
+	// Notify would enable a signal that the parent ignored (nohup, a
+	// background job of a script), so keep those ignored.
+	for _, candidate := range []os.Signal{syscall.SIGINT, syscall.SIGHUP} {
+		if !signal.Ignored(candidate) {
+			wanted = append(wanted, candidate)
+		}
+	}
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	signal.Notify(signals, wanted...)
+	return signals
+}
 
+// shutdown turns a signal into an unmount. It never stops catching signals.
+type shutdown struct {
+	signals <-chan os.Signal
+	logger  zerolog.Logger
+}
+
+// waitUnmount returns when done is closed: after a signal and a successful
+// unmount, or after an external umount. A busy mount stays served, and a
+// later signal tries again.
+func (s *shutdown) waitUnmount(done <-chan struct{}, unmount func() error) {
 	for {
 		select {
 		case <-done:
 			return
-		case received := <-signals:
-			logger.Info().Str("signal", received.String()).Msg("unmounting")
-			if err := server.Unmount(); err != nil {
-				logger.Error().Err(err).Msg("unmount failed, still serving; send the signal again to retry")
+		case received := <-s.signals:
+			s.logger.Info().Str("signal", received.String()).Msg("unmounting")
+			if err := unmount(); err != nil {
+				s.logger.Error().Err(err).Msg("unmount failed, still serving; send the signal again to retry")
 				continue
 			}
 			<-done
 			return
+		}
+	}
+}
+
+// sync runs syncDevice. A signal during the sync is logged and ignored, so
+// that the sync always completes.
+func (s *shutdown) sync(syncDevice func() error) error {
+	s.logger.Info().Msg("syncing the device")
+	result := make(chan error, 1)
+	go func() { result <- syncDevice() }()
+	for {
+		select {
+		case err := <-result:
+			return err
+		case received := <-s.signals:
+			s.logger.Warn().Str("signal", received.String()).Msg("sync in progress, the signal is ignored")
 		}
 	}
 }

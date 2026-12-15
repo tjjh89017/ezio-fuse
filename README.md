@@ -188,8 +188,11 @@ write `-w -a`, not `-wa`. The device size comes from
 `BLKGETSIZE64` for a block device and from `stat` for a regular file. Other
 file types and a size of zero are rejected.
 
-SIGINT and SIGTERM unmount. If the mount is busy, ezio-fuse logs it and keeps
-serving; send the signal again to retry. An external `umount` also ends the
+Ctrl-C (SIGINT), SIGTERM and SIGHUP unmount and sync cleanly, also when
+they arrive during the mount or during the final sync. If the mount is busy,
+ezio-fuse logs it and keeps serving; send the signal again to retry.
+`kill -9` gives no guarantee that the data is on the disk, and can leave a
+dead mount, which `umount` or `fusermount3 -u` removes. An external `umount` also ends the
 daemon. The exit code is 0 only when the mount, the unmount and the final
 sync of the device succeeded, 1 on a failure and 2 on a usage error. A
 usage error, also a run without arguments, prints the error and
