@@ -21,7 +21,9 @@ done
 
 echo "::error::the command runs longer than $limit s; diagnostics follow"
 ps -eo pid,ppid,stat,wchan:32,etime,args --forest
-tests=$(pgrep -f '\.test( |$)' || true)
+# Match the program path only, not a wrapper that has a test path in its
+# arguments (bash, env, sudo).
+tests=$(pgrep -f '^[^ ]*\.test( |$)' || true)
 for p in $tests; do
 	echo "===== test process $p"
 	sudo cat "/proc/$p/status"
@@ -51,7 +53,7 @@ for _ in $(seq 60); do
 	kill -0 "$pid" 2> /dev/null || break
 	sleep 1
 done
-sudo pkill -KILL -f '\.test( |$)'
+sudo pkill -KILL -f '^[^ ]*\.test( |$)'
 # shellcheck disable=SC2086
 sudo kill -KILL "$pid" $tests 2> /dev/null
 wait "$pid"
