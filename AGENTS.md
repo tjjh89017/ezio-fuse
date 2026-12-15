@@ -22,10 +22,11 @@ full semantics table.
 ## Commands
 
 ```sh
-make build    # static binary ./ezio-fuse
-make test     # go test -race -cover ./...
+make build          # static binary ./ezio-fuse
+make test           # go test -race -cover ./...
+make test-deadlock  # filesystem tests with GOGC=1, GOMAXPROCS=1 and 2
 make vet
-make lint     # golangci-lint, config in .golangci.yml
+make lint           # golangci-lint, config in .golangci.yml
 make fmt
 ```
 
