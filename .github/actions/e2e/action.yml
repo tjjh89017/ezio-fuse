@@ -211,7 +211,7 @@ runs:
         if compgen -G "$dir/*.out" > /dev/null; then
           {
             echo '```'
-            grep -h -E 'STRESS|repeat:|FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
+            grep -h -E 'STRESS|repeat:|FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|device check|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
             echo '```'
             if [ -s "$dir/skips.txt" ]; then
               echo "Skipped for a missing option:"

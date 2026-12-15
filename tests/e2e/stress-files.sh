@@ -3,8 +3,8 @@
 # shellcheck source-path=SCRIPTDIR
 # Stress job "Files": each round writes random data to a loop device, mounts
 # it read-write (with or without --offset), and runs stressfs.py with several
-# workers. After the unmount the whole device, gaps included, must equal the
-# model of stressfs.py.
+# workers. After the unmount stressfs.py checks the whole device, gaps
+# included, against its model.
 #
 # Environment (see also lib.sh and stress-lib.sh):
 #   ROUND_SECONDS  run time of one mount (default: a quarter of MINUTES,
@@ -41,18 +41,19 @@ while stress_next; do
 	start_fuse "f$STRESS_ROUND" "$DEV" "$M" "${args[@]}"
 	log "--offset $offset"
 	rc=0
-	rm -f "$LOG_DIR/history.txt"
-	STRESS_DEVICE=$DEV STRESS_HISTORY=$LOG_DIR/history.txt python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
+	rm -f "$LOG_DIR/history.txt" "$WORK_DIR/mask.img"
+	truncate -s "$SIZE" "$WORK_DIR/mask.img"
+	STRESS_DEVICE=$DEV STRESS_HISTORY=$LOG_DIR/history.txt STRESS_MASK=$WORK_DIR/mask.img \
+		python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
 		"$ROUND_SEED" "$ROUND_SECONDS" "$WORKERS" | tee "$WORK_DIR/round.txt" || rc=$?
 	read -r _ ops _ bytes _ < <(grep '^ops ' "$WORK_DIR/round.txt" || echo "ops 0 bytes 0")
 	stress_count "$ops" "$bytes"
 	((rc == 0)) || stress_fail "stressfs.py exits with $rc"
 	stop_fuse "f$STRESS_ROUND" TERM
-	if ! cmp -s "$WORK_DIR/expect.img" "$DEV"; then
-		python3 "$E2E_DIR/stressfs.py" diff "$WORK_DIR/expect.img" "$DEV" $((SIZE - offset)) "$offset" \
-			"$ROUND_SEED" "$WORKERS"
+	python3 "$E2E_DIR/stressfs.py" check "$WORK_DIR/expect.img" "$WORK_DIR/mask.img" "$DEV" \
+		$((SIZE - offset)) "$offset" "$ROUND_SEED" "$WORKERS" "$LOG_DIR/history.txt" ||
 		stress_fail "the device differs from the model after the unmount"
-	fi
-	log "ok: the whole device equals the model"
+	# The history of every operation is kept for a failed round only.
+	rm -f "$LOG_DIR/history.txt"
 	rm -f "$LOG_DIR/fuse-f$STRESS_ROUND.log"
 done
