@@ -18,7 +18,8 @@
 #                source must have extents and gaps that do not fill a 4 KiB page
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
-#   ARIA2_ALLOC  --file-allocation of an aria2 leecher (default prealloc)
+#   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
+#                or disk_write_mode of a libtorrent leecher (default: library)
 #
 # The swarm stays on the runner: the torrent names only the local opentracker,
 # every client has DHT, PEX, LSD, UPnP and NAT-PMP off and binds to 127.0.0.1
@@ -34,7 +35,14 @@ LEECHER=${2:?usage: transfer.sh SEEDER LEECHER}
 BLOCK_SIZE=${BLOCK_SIZE:-4096}
 IMAGE_MIB=${IMAGE_MIB:-1024}
 TIMEOUT=${TIMEOUT:-900}
-ARIA2_ALLOC=${ARIA2_ALLOC:-prealloc}
+CLIENT_OPTION=${CLIENT_OPTION:-}
+ARIA2_ALLOC=prealloc
+LT_WRITE_MODE=
+case $LEECHER in
+aria2) ARIA2_ALLOC=${CLIENT_OPTION:-prealloc} ;;
+libtorrent) LT_WRITE_MODE=$CLIENT_OPTION ;;
+*) [[ -z $CLIENT_OPTION ]] || die "CLIENT_OPTION is for an aria2 or libtorrent leecher" ;;
+esac
 EZIO_SRC=${EZIO_SRC:-}
 EZIO_BIN=${EZIO_BIN:-}
 # The partition name is the torrent name; the files are <name>/<hex offset>.
@@ -268,7 +276,9 @@ start_client() {
 	log "start $kind as $role (target $target)"
 	case $kind in
 	libtorrent)
-		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" \
+		local mode=
+		[[ $seed == seed ]] || mode=$LT_WRITE_MODE
+		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" "$mode" \
 			< /dev/null > "$log" 2>&1 &
 		pid=$!
 		CKIND[$role]=lt

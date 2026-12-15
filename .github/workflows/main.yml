@@ -179,35 +179,35 @@ jobs:
   # on the raw device. With 1 KiB ext4 blocks, extents and gaps end inside
   # a 4 KiB page, which catches page-sized write-back of mmap clients.
   e2e-transfer:
-    name: E2E transfer (linux/${{ matrix.arch }}, ${{ matrix.seeder }} -> ${{ matrix.leecher }}, ${{ matrix.block-size }}${{ matrix.aria2-alloc && format(', {0}', matrix.aria2-alloc) || '' }})
+    name: E2E transfer (linux/${{ matrix.arch }}, ${{ matrix.case.seeder }} -> ${{ matrix.case.leecher }}, ${{ matrix.case.block-size }}${{ matrix.case.option && format(', {0}', matrix.case.option) || '' }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     needs: build
     strategy:
       fail-fast: false
+      # Each case runs on both architectures.
       matrix:
-        include:
+        arch: [amd64, arm64]
+        case:
           # The plain release binary, the artifact that users get.
-          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 4096, binary: release }
-          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
-          - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 4096 }
-          - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 1024 }
-          - { arch: amd64, seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }
-          - { arch: amd64, seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
-          - { arch: amd64, seeder: transmission, leecher: qbittorrent, block-size: 4096 }
-          - { arch: amd64, seeder: ezio, leecher: libtorrent, block-size: 4096 }
-          - { arch: amd64, seeder: ezio, leecher: libtorrent, block-size: 1024 }
-          - { arch: amd64, seeder: libtorrent, leecher: ezio, block-size: 4096 }
-          - { arch: amd64, seeder: aria2, leecher: aria2, block-size: 4096 }
-          - { arch: amd64, seeder: aria2, leecher: aria2, block-size: 1024 }
-          - { arch: amd64, seeder: libtorrent, leecher: aria2, block-size: 1024, aria2-alloc: none }
-          - { arch: amd64, seeder: libtorrent, leecher: aria2, block-size: 1024, aria2-alloc: falloc }
-          - { arch: arm64, seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
-          - { arch: arm64, seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
-          - { arch: arm64, seeder: transmission, leecher: transmission, block-size: 1024 }
-          - { arch: arm64, seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
-          - { arch: arm64, seeder: ezio, leecher: libtorrent, block-size: 1024 }
-          - { arch: arm64, seeder: aria2, leecher: aria2, block-size: 1024 }
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 4096, binary: release }
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
+          # libtorrent 2.0 writes with pwrite by default; both write paths.
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: always_mmap_write }
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: always_pwrite }
+          - { seeder: transmission, leecher: transmission, block-size: 4096 }
+          - { seeder: transmission, leecher: transmission, block-size: 1024 }
+          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }
+          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
+          - { seeder: transmission, leecher: qbittorrent, block-size: 4096 }
+          - { seeder: ezio, leecher: libtorrent, block-size: 4096 }
+          - { seeder: ezio, leecher: libtorrent, block-size: 1024 }
+          - { seeder: libtorrent, leecher: ezio, block-size: 4096 }
+          - { seeder: libtorrent, leecher: ezio, block-size: 1024 }
+          - { seeder: aria2, leecher: aria2, block-size: 4096 }
+          - { seeder: aria2, leecher: aria2, block-size: 1024 }
+          - { seeder: libtorrent, leecher: aria2, block-size: 1024, option: none }
+          - { seeder: libtorrent, leecher: aria2, block-size: 1024, option: falloc }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -216,12 +216,12 @@ jobs:
         with:
           suite: transfer
           arch: ${{ matrix.arch }}
-          seeder: ${{ matrix.seeder }}
-          leecher: ${{ matrix.leecher }}
-          block-size: ${{ matrix.block-size }}
-          aria2-alloc: ${{ matrix.aria2-alloc || 'prealloc' }}
-          binary: ${{ matrix.binary || 'cover' }}
-          logs-name: e2e-logs-${{ matrix.arch }}-${{ matrix.seeder }}-${{ matrix.leecher }}-${{ matrix.block-size }}${{ matrix.aria2-alloc && format('-{0}', matrix.aria2-alloc) || '' }}
+          seeder: ${{ matrix.case.seeder }}
+          leecher: ${{ matrix.case.leecher }}
+          block-size: ${{ matrix.case.block-size }}
+          option: ${{ matrix.case.option || '' }}
+          binary: ${{ matrix.case.binary || 'cover' }}
+          logs-name: e2e-logs-${{ matrix.arch }}-${{ matrix.case.seeder }}-${{ matrix.case.leecher }}-${{ matrix.case.block-size }}${{ matrix.case.option && format('-{0}', matrix.case.option) || '' }}
 
   # One stable check the ruleset can require for every e2e cell.
   e2e-required:

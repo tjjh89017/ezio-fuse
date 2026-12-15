@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Drive the BitTorrent clients of the end-to-end tests.
 
-bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE
+bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE [WRITE_MODE]
     a libtorrent session in the foreground; it writes its status to
     STATUS_FILE every second and leaves cleanly on SIGTERM
 bt.py tr-add RPC_URL TORRENT SAVE_PATH [verify]
@@ -49,12 +49,18 @@ def alert_mask(lt):
             | c.tracker_notification)
 
 
-def lt_run(torrent, save_path, port, status_file):
+# disk_write_mode of libtorrent 2.0.10 and later.
+LT_WRITE_MODES = {'always_pwrite': 0, 'always_mmap_write': 1, 'auto_mmap_write': 2}
+
+
+def lt_run(torrent, save_path, port, status_file, write_mode=''):
     import libtorrent as lt
-    # The bindings take the default disk I/O of the library: mmap in 2.x.
+    # The bindings take the default disk I/O of the library: mmap storage
+    # in 2.x, which writes with pwrite or through the map by disk_write_mode.
     major = int(lt.__version__.split('.')[0])
     print('libtorrent %s, disk I/O: %s' % (
-        lt.__version__, 'mmap (2.x default)' if major >= 2 else 'pread/pwrite (1.x)'), flush=True)
+        lt.__version__, 'mmap storage (2.x default)' if major >= 2 else 'pread/pwrite (1.x)'),
+        flush=True)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
@@ -70,10 +76,14 @@ def lt_run(torrent, save_path, port, status_file):
         'alert_mask': alert_mask(lt),
         'user_agent': 'ezio-fuse-e2e',
     }
+    if write_mode:
+        settings['disk_write_mode'] = LT_WRITE_MODES[write_mode]
     # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
     try:
         ses = lt.session(settings, 0)
         print('session without default plugins: PEX off', flush=True)
+        print('disk_write_mode: %s' % ses.get_settings().get('disk_write_mode', 'not supported'),
+              flush=True)
     except TypeError as e:
         sys.exit('libtorrent session(settings, flags) is missing, PEX stays on: %s' % e)
     atp = lt.add_torrent_params()

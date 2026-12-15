@@ -20,10 +20,10 @@ inputs:
     description: 'transfer: ext4 block size of the source, 1024 or 4096'
     required: false
     default: '4096'
-  aria2-alloc:
-    description: 'transfer: --file-allocation of an aria2 leecher'
+  option:
+    description: 'transfer: --file-allocation of an aria2 leecher, or disk_write_mode of a libtorrent leecher; empty for the default'
     required: false
-    default: 'prealloc'
+    default: ''
   binary:
     description: 'cover (coverage counters, data to GOCOVERDIR) or release (the plain artifact)'
     required: false
@@ -137,7 +137,7 @@ runs:
         SEEDER: ${{ inputs.seeder }}
         LEECHER: ${{ inputs.leecher }}
         BLOCK_SIZE: ${{ inputs.block-size }}
-        ARIA2_ALLOC: ${{ inputs.aria2-alloc }}
+        CLIENT_OPTION: ${{ inputs.option }}
       run: |
         set -euo pipefail
         bin=$(find "$RUNNER_TEMP/dist" -name 'ezio-fuse-linux-*' -type f | head -n 1)
@@ -151,7 +151,7 @@ runs:
         # sudo-rs of the runner ignores -E, so env passes each value.
         vars=("PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/e2e-logs"
           "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
-          "BLOCK_SIZE=$BLOCK_SIZE" "ARIA2_ALLOC=$ARIA2_ALLOC" "GOCOVERDIR=$covdir")
+          "BLOCK_SIZE=$BLOCK_SIZE" "CLIENT_OPTION=$CLIENT_OPTION" "GOCOVERDIR=$covdir")
         case "$SUITE" in
           cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
           fileops)
