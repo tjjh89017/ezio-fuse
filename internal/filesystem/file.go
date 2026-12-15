@@ -4,8 +4,6 @@ package filesystem
 
 import (
 	"context"
-	"errors"
-	"io"
 	"sync/atomic"
 	"syscall"
 
@@ -90,8 +88,11 @@ func (n *fileNode) Read(_ context.Context, _ fs.FileHandle, dest []byte, off int
 		return fuse.ReadResultData(nil), 0
 	}
 	count := min(int64(len(dest)), size-off)
+	// ReadAt fills dest or fails. io.EOF means that the backing file shrank
+	// below the device size; it gives EIO, because a short reply would end
+	// the file for the kernel.
 	read, err := n.filesystem.device.ReadAt(dest[:count], n.off+off)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil {
 		return nil, toErrno(err)
 	}
 	return fuse.ReadResultData(dest[:read]), 0

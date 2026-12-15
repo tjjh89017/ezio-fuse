@@ -4,7 +4,9 @@ package filesystem
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -617,4 +619,62 @@ func TestWarnRefusedName(t *testing.T) {
 	if got := len(filesystem.warned); got > maxWarnedNames {
 		t.Errorf("%d names kept, want at most %d", got, maxWarnedNames)
 	}
+}
+
+func TestToErrno(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want syscall.Errno
+	}{
+		{name: "nil", err: nil, want: 0},
+		{name: "errno", err: syscall.ENOSPC, want: syscall.ENOSPC},
+		{name: "x/sys errno", err: unix.EFBIG, want: syscall.EFBIG},
+		{name: "wrapped errno", err: fmt.Errorf("pwrite: %w", syscall.EIO), want: syscall.EIO},
+		{name: "path error", err: &os.PathError{Op: "read", Path: "/dev/sdb", Err: syscall.EROFS}, want: syscall.EROFS},
+		{name: "short write", err: io.ErrShortWrite, want: syscall.EIO},
+		{name: "end of file", err: io.EOF, want: syscall.EIO},
+		{name: "closed file", err: os.ErrClosed, want: syscall.EIO},
+		{name: "plain error", err: errors.New("unknown"), want: syscall.EIO},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := toErrno(tt.err); got != tt.want {
+				t.Errorf("toErrno(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestReadErrors checks that a failed device read gives an error and never
+// a short reply, which the kernel would take as the end of the file.
+func TestReadErrors(t *testing.T) {
+	const off = 0x1000
+	t.Run("negative offset", func(t *testing.T) {
+		filesystem, _, _ := newTestFS(t, true)
+		n := filesystem.node(fullFile(filesystem, off))
+		if _, errno := n.Read(t.Context(), nil, make([]byte, 10), -1); errno != syscall.EINVAL {
+			t.Errorf("Read(-1) errno = %v, want EINVAL", errno)
+		}
+	})
+	t.Run("backing file shrank", func(t *testing.T) {
+		filesystem, path, _ := newTestFS(t, true)
+		n := filesystem.node(fullFile(filesystem, off))
+		if err := os.Truncate(path, off+100); err != nil {
+			t.Fatal(err)
+		}
+		if res, errno := n.Read(t.Context(), nil, make([]byte, 4096), 0); errno != syscall.EIO {
+			t.Errorf("Read() = %v, %v, want EIO", res, errno)
+		}
+	})
+	t.Run("closed device", func(t *testing.T) {
+		filesystem, _, _ := newTestFS(t, true)
+		n := filesystem.node(fullFile(filesystem, off))
+		if err := filesystem.device.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if res, errno := n.Read(t.Context(), nil, make([]byte, 4096), 0); errno != syscall.EIO {
+			t.Errorf("Read() = %v, %v, want EIO", res, errno)
+		}
+	})
 }
