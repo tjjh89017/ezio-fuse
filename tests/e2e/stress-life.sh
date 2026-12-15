@@ -41,7 +41,7 @@ while True:
 stop() {
 	case $1 in
 	TERM | INT) kill "-$1" "$daemon" ;;
-	fusermount) fusermount3 -u "$M" 2> /dev/null || log "fusermount3 -u fails (busy)" ;;
+	fusermount) fusermount3 -u "$M" || log "fusermount3 -u exits with $?" ;;
 	esac
 }
 

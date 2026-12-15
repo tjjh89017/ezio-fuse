@@ -17,6 +17,7 @@ unlinks and reopens files in a random order. Every read is a full read up to
 the size from stat, so a short reply of the daemon fails. The main process
 drops the page cache at random times.
 """
+import collections
 import errno
 import mmap
 import os
@@ -61,6 +62,8 @@ class Extent:
         self.exists = False
         self.size = 0
         self.fd = None
+        # The last operations, printed with a failure.
+        self.history = collections.deque(maxlen=12)
 
     def path(self, rng):
         # Each spelling of the same value is the same file.
@@ -90,7 +93,8 @@ class Worker:
         self.bytes = 0
 
     def fail(self, extent, what):
-        raise Failure('worker %d, operation %d, %s: %s' % (self.number, self.ops, extent.where(), what))
+        raise Failure('worker %d, operation %d, %s: %s\n  last operations: %s'
+                      % (self.number, self.ops, extent.where(), what, '; '.join(extent.history)))
 
     def open(self, e, flags=os.O_RDWR):
         if e.fd is None:
@@ -117,14 +121,19 @@ class Worker:
         if len(data) != e.size:
             self.fail(e, 'full read gives %d bytes, size %d (short read)' % (len(data), e.size))
         if data != bytes(e.model[:e.size]):
-            first = next(i for i in range(e.size) if data[i] != e.model[i])
-            self.fail(e, 'full read differs from byte %d on' % first)
+            wrong = [i for i in range(e.size) if data[i] != e.model[i]]
+            zeros = sum(1 for i in wrong if data[i] == 0)
+            self.fail(e, 'full read differs in %d bytes from %d to %d (%d of them read as 0); '
+                      'device offset of the first %d'
+                      % (len(wrong), wrong[0], wrong[-1], zeros, e.off + wrong[0]))
         self.check_size(e)
 
     def step(self, op, e):
         rng = self.rng
+        self.detail = ''
         if not e.exists and op not in ('create', 'stat'):
             op = 'create'
+            self.detail = ' (instead)'
         if op == 'create':
             fd = os.open(e.path(rng), os.O_RDWR | os.O_CREAT, 0o644)
             self.close(e)
@@ -151,6 +160,7 @@ class Worker:
             e.model[off:off + n] = data
             e.size = max(e.size, off + n)
             self.bytes += n
+            self.detail = ' [%d,%d)' % (off, off + n)
         elif op == 'read':
             self.check_read(e)
         elif op == 'pread':
@@ -179,6 +189,7 @@ class Worker:
                         m[off:off + n] = data
                         m.flush()
                         e.model[off:off + n] = data
+                        self.detail = ' write [%d,%d)' % (off, off + n)
                     elif m[off:off + n] != bytes(e.model[off:off + n]):
                         self.fail(e, 'mapped read of %d at %d differs' % (n, off))
                 self.bytes += n
@@ -211,8 +222,10 @@ class Worker:
             e = self.rng.choice(self.extents)
             op = self.rng.choice(OPS)
             self.ops += 1
+            before = e.size
             try:
                 self.step(op, e)
+                e.history.append('%s %d->%d%s' % (op, before, e.size, self.detail))
             except OSError as err:
                 self.fail(e, '%s: %s' % (op, errno.errorcode.get(err.errno, err)))
         for e in self.extents:
