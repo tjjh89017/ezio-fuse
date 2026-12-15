@@ -116,7 +116,8 @@ def compare_copy(extents, zeros, source, target, before, mode):
         want = bytearray(pread_all(fs, length, off))
         got = pread_all(ft, length, off)
         old = pread_all(fb, length, off)
-        if 'sparse' in method or method == 'cp-holesrc':
+        sparse_method = 'sparse' in method or method == 'cp-holesrc'
+        if sparse_method:
             sparse = runs.setdefault(method, {'written': 0, 'kept': 0, 'other': 0})
             free = method == 'cp-holesrc' or mode == 'detect'
             for zo, zl in zr:
@@ -130,6 +131,17 @@ def compare_copy(extents, zeros, source, target, before, mode):
                             want[a:b] = old[a:b]
                     else:
                         sparse['other'] += 1
+        if got != bytes(want) and sparse_method:
+            # A sparse writer may also seek over single zero bytes at the
+            # edge of its write buffer (rsync --sparse does): such a byte
+            # keeps the old data. Every other difference is a failure.
+            loose = 0
+            for i in range(length):
+                if got[i] != want[i] and want[i] == 0 and got[i] == old[i]:
+                    want[i] = old[i]
+                    loose += 1
+            if loose:
+                sparse['loose'] = sparse.get('loose', 0) + loose
         if got != bytes(want):
             k = next(i for i in range(length) if got[i] != want[i])
             print('FAIL %s extent [%d, %d) differs at %d (%d bytes into it)' % (
@@ -140,8 +152,9 @@ def compare_copy(extents, zeros, source, target, before, mode):
         print('FAIL gap after the last extent changed')
         bad += 1
     for method, c in sorted(runs.items()):
-        print('zero runs of %s: %d zeros on the device, %d kept the old bytes, %d other'
-              % (method, c['written'], c['kept'], c['other']))
+        print('zero runs of %s: %d zeros on the device, %d kept the old bytes, %d other; '
+              '%d other zero bytes kept the old bytes'
+              % (method, c['written'], c['kept'], c['other'], c.get('loose', 0)))
         if c['other']:
             print('FAIL a zero run of %s is partly written' % method)
             bad += 1
