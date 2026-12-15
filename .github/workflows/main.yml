@@ -72,8 +72,9 @@ jobs:
     name: Build (linux/${{ matrix.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # No needs: the e2e jobs run also when lint or a Go test fails, so that
-    # one run shows every problem. The required checks still fail.
+    needs:
+      - lint
+      - test-required
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -134,7 +135,7 @@ jobs:
     name: E2E CLI (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    needs: build
+    needs: build-required
     strategy:
       fail-fast: false
       matrix:
@@ -154,16 +155,16 @@ jobs:
   # Integrity with ordinary file tools and no BitTorrent client, beside the
   # transfer jobs, so that a failure points to the file system or a client.
   e2e-fileops:
-    name: E2E file tools (linux/${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    name: E2E file tools (linux/${{ matrix.arch }}, ${{ matrix.os.name }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 30
-    needs: build
+    needs: build-required
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-latest }
-          - { arch: arm64, runner: ubuntu-26.04-arm }
+        arch: [amd64, arm64]
+        os:
+          - { name: host, image: '' }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -172,7 +173,8 @@ jobs:
         with:
           suite: fileops
           arch: ${{ matrix.arch }}
-          logs-name: e2e-logs-fileops-${{ matrix.arch }}
+          image: ${{ matrix.os.image }}
+          logs-name: e2e-logs-fileops-${{ matrix.arch }}-${{ matrix.os.name }}
 
   # Restore of a partclone torrent from a seeder to a leecher on 127.0.0.1.
   # A client other than ezio works through ezio-fuse; ezio is native EZIO
@@ -182,7 +184,7 @@ jobs:
     name: E2E transfer (linux/${{ matrix.arch }}, ${{ matrix.case.seeder }} -> ${{ matrix.case.leecher }}, ${{ matrix.case.block-size }}${{ matrix.case.option && format(', {0}', matrix.case.option) || '' }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
-    needs: build
+    needs: build-required
     strategy:
       fail-fast: false
       # Each case runs on both architectures.
@@ -223,7 +225,29 @@ jobs:
           binary: ${{ matrix.case.binary || 'cover' }}
           logs-name: e2e-logs-${{ matrix.arch }}-${{ matrix.case.seeder }}-${{ matrix.case.leecher }}-${{ matrix.case.block-size }}${{ matrix.case.option && format('-{0}', matrix.case.option) || '' }}
 
-  # One stable check the ruleset can require for every e2e cell.
+  # Restore over HTTP with wget, curl and aria2c, and client behavior on a
+  # second download and on a mount point with no mount.
+  e2e-http:
+    name: E2E HTTP (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    needs: build-required
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e
+        with:
+          suite: http
+          arch: ${{ matrix.arch }}
+          logs-name: e2e-logs-http-${{ matrix.arch }}
+
+  # One stable check the ruleset can require for every e2e cell. A skipped
+  # job is a failure, so that a skipped e2e never looks green.
   e2e-required:
     name: E2E
     runs-on: ubuntu-latest
@@ -232,6 +256,7 @@ jobs:
       - e2e-cli
       - e2e-fileops
       - e2e-transfer
+      - e2e-http
     if: always()
     steps:
       - name: All e2e cells passed
@@ -239,14 +264,17 @@ jobs:
           CLI: ${{ needs.e2e-cli.result }}
           FILEOPS: ${{ needs.e2e-fileops.result }}
           TRANSFER: ${{ needs.e2e-transfer.result }}
+          HTTP: ${{ needs.e2e-http.result }}
         run: |
           echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
+          echo "e2e-http: $HTTP"
           echo "e2e-cli: $CLI"
           echo "e2e-fileops: $FILEOPS"
           echo "e2e-transfer: $TRANSFER"
           [ "$CLI" = "success" ]
           [ "$FILEOPS" = "success" ]
           [ "$TRANSFER" = "success" ]
+          [ "$HTTP" = "success" ]
 
   # Statement coverage of the unit tests, the e2e jobs and both together.
   # It reports what exists, also when a job failed.
@@ -259,6 +287,7 @@ jobs:
       - e2e-cli
       - e2e-fileops
       - e2e-transfer
+      - e2e-http
     if: always()
     steps:
       - uses: actions/checkout@v7
@@ -282,11 +311,12 @@ jobs:
           CLI: ${{ needs.e2e-cli.result }}
           FILEOPS: ${{ needs.e2e-fileops.result }}
           TRANSFER: ${{ needs.e2e-transfer.result }}
+          HTTP: ${{ needs.e2e-http.result }}
         run: |
           set -euo pipefail
           echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
           {
-            echo "Job results: test $TEST, e2e-cli $CLI, e2e-fileops $FILEOPS, e2e-transfer $TRANSFER."
+            echo "Job results: test $TEST, e2e-cli $CLI, e2e-fileops $FILEOPS, e2e-transfer $TRANSFER, e2e-http $HTTP."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
           mkdir -p report
@@ -326,3 +356,20 @@ jobs:
           path: report
           retention-days: 14
           if-no-files-found: warn
+      # The report above shows what exists; the job is green only when every
+      # measured job passed and both kinds of data are there.
+      - name: Require complete coverage data
+        env:
+          TEST: ${{ needs.test.result }}
+          CLI: ${{ needs.e2e-cli.result }}
+          FILEOPS: ${{ needs.e2e-fileops.result }}
+          TRANSFER: ${{ needs.e2e-transfer.result }}
+          HTTP: ${{ needs.e2e-http.result }}
+        run: |
+          ok=1
+          for r in "$TEST" "$CLI" "$FILEOPS" "$TRANSFER" "$HTTP"; do
+            [ "$r" = success ] || ok=0
+          done
+          compgen -G "cover-unit/*/cover.out" > /dev/null || { echo "no unit test profile"; ok=0; }
+          compgen -G "covdata/*/covmeta.*" > /dev/null || { echo "no e2e coverage data"; ok=0; }
+          [ "$ok" = 1 ]

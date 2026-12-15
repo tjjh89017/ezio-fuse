@@ -3,7 +3,7 @@ description: 'Run an end-to-end test of ezio-fuse on loop devices'
 
 inputs:
   suite:
-    description: 'cli, fileops or transfer'
+    description: 'cli, fileops, transfer or http'
     required: true
   arch:
     description: 'Architecture of the ezio-fuse build artifact'
@@ -22,6 +22,10 @@ inputs:
     default: '4096'
   option:
     description: 'transfer: --file-allocation of an aria2 leecher, or disk_write_mode of a libtorrent leecher; empty for the default'
+    required: false
+    default: ''
+  image:
+    description: 'fileops: a container image to run the tests in; empty for the runner itself'
     required: false
     default: ''
   binary:
@@ -62,6 +66,7 @@ runs:
         case "$SUITE" in
           cli) pkgs+=(acl libcap2-bin) ;;
           fileops) pkgs+=(fio rsync) ;;
+          http) pkgs+=(wget curl aria2) ;;
         esac
         if [ "$SUITE" = transfer ]; then
           pkgs+=(partclone opentracker python3-libtorrent)
@@ -138,6 +143,7 @@ runs:
         LEECHER: ${{ inputs.leecher }}
         BLOCK_SIZE: ${{ inputs.block-size }}
         CLIENT_OPTION: ${{ inputs.option }}
+        IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
         bin=$(find "$RUNNER_TEMP/dist" -name 'ezio-fuse-linux-*' -type f | head -n 1)
@@ -158,6 +164,7 @@ runs:
             sudo env "${vars[@]}" bash tests/e2e/fileops.sh
             sudo env "${vars[@]}" bash tests/e2e/rsync.sh ;;
           transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
+          http) sudo env "${vars[@]}" bash tests/e2e/http.sh ;;
           *) echo "unknown suite: $SUITE"; exit 1 ;;
         esac
 
@@ -171,6 +178,10 @@ runs:
             echo '```'
             grep -h -E 'FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
             echo '```'
+            if [ -s "$dir/skips.txt" ]; then
+              echo "Skipped for a missing option:"
+              sed 's/^/- /' "$dir/skips.txt"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
         else
           echo "No summary: the test stopped before it wrote a log." >> "$GITHUB_STEP_SUMMARY"
