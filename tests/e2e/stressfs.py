@@ -4,11 +4,15 @@
 model in memory.
 
 stressfs.py run MNT IMAGE SERVED OFFSET SEED SECONDS WORKERS
-stressfs.py diff IMAGE DEVICE SERVED OFFSET SEED WORKERS
-    the ranges where DEVICE differs from IMAGE, with the file of each
     MNT     read-write mount
     IMAGE   expected device content; it holds the device content at the
             start, and the result is written back into it at the end
+    STRESS_MASK names a file of the device size: 1 is written into it for
+    each byte that may also be 0 on the device (see below), and
+    STRESS_HISTORY a log of every operation
+stressfs.py check IMAGE MASK DEVICE SERVED OFFSET SEED WORKERS HISTORY
+    compare DEVICE with IMAGE after the unmount; print each wrong range with
+    the operations of its file that touched it
     SERVED  served size (device size - OFFSET)
     OFFSET  --offset of the daemon
     WORKERS processes that run at the same time, each on its own extents
@@ -26,8 +30,14 @@ because it zeroes the tail of a page beyond the end of the file; a read
 may give either the device byte or 0 there, and nothing else. Every
 written byte must read exactly. STRESS_DEVICE names the device, so that a
 failure shows the device bytes too.
+
+After the unmount, a byte that the last life of a file wrote must hold the
+written value. A byte below the largest size that the file had, which the
+last life did not write, may hold the old value or 0: writeback of a mapped
+page sends the whole page, also the zeros that the page cache shows for
+bytes that no client wrote. Every other byte (above the largest size, in a
+gap, before OFFSET) must be unchanged.
 """
-import collections
 import errno
 import mmap
 import os
@@ -74,8 +84,10 @@ class Extent:
         self.fd = None
         # 1 for each byte written in this life and not cut off since.
         self.written = bytearray(length)
-        # The last operations, printed with a failure.
-        self.history = collections.deque(maxlen=12)
+        # 1 for each byte written in this life, also when cut off since.
+        self.life = bytearray(length)
+        self.largest = 0
+        self.history = []
 
     def path(self, rng):
         # Each spelling of the same value is the same file.
@@ -109,7 +121,7 @@ class Worker:
 
     def fail(self, extent, what):
         raise Failure('worker %d, operation %d, %s: %s\n  last operations: %s'
-                      % (self.number, self.ops, extent.where(), what, '; '.join(extent.history)))
+                      % (self.number, self.ops, extent.where(), what, '; '.join(h[0] for h in extent.history[-12:])))
 
     def open(self, e, flags=os.O_RDWR):
         if e.fd is None:
@@ -162,9 +174,9 @@ class Worker:
     def step(self, op, e):
         rng = self.rng
         self.detail = ''
+        self.span = None
         if not e.exists and op not in ('create', 'stat'):
             op = 'create'
-            self.detail = ' (instead)'
         if op == 'create':
             fd = os.open(e.path(rng), os.O_RDWR | os.O_CREAT, 0o644)
             self.close(e)
@@ -172,6 +184,7 @@ class Worker:
             if not e.exists:
                 e.exists, e.size = True, 0
                 e.written = bytearray(e.length)
+                e.life = bytearray(e.length)
             self.check_size(e)
         elif op == 'truncate':
             size = rng.randrange(0, e.length + 1)
@@ -192,7 +205,9 @@ class Worker:
                 done += os.pwrite(fd, data[done:], off + done)
             e.model[off:off + n] = data
             e.written[off:off + n] = b'\x01' * n
+            e.life[off:off + n] = b'\x01' * n
             e.size = max(e.size, off + n)
+            self.span = (off, off + n)
             self.bytes += n
             self.detail = ' [%d,%d)' % (off, off + n)
         elif op == 'read':
@@ -223,6 +238,8 @@ class Worker:
                         m.flush()
                         e.model[off:off + n] = data
                         e.written[off:off + n] = b'\x01' * n
+                        e.life[off:off + n] = b'\x01' * n
+                        self.span = (off, off + n)
                         self.detail = ' write [%d,%d)' % (off, off + n)
                     else:
                         self.verify(e, off, m[off:off + n], 'mapped read of %d at %d' % (n, off))
@@ -250,6 +267,7 @@ class Worker:
                     self.fail(e, 'an unlinked or uncreated name exists')
                 except FileNotFoundError:
                     pass
+        return op
 
     def run(self, deadline):
         while time.time() < deadline:
@@ -258,8 +276,12 @@ class Worker:
             self.ops += 1
             before = e.size
             try:
-                self.step(op, e)
-                e.history.append('%s %d->%d%s' % (op, before, e.size, self.detail))
+                op = self.step(op, e)
+                e.largest = max(e.largest, e.size)
+                span = self.span
+                if span is None and before != e.size:
+                    span = (min(before, e.size), max(before, e.size))
+                e.history.append(('%s %d->%d%s' % (op, before, e.size, self.detail), span))
             except OSError as err:
                 self.fail(e, '%s: %s' % (op, errno.errorcode.get(err.errno, err)))
         for e in self.extents:
@@ -289,11 +311,22 @@ def run(mnt, image, served, offset, seed, seconds, workers):
                     # The model is the expected device content of the extents.
                     for e in own:
                         os.pwrite(img.fileno(), bytes(e.model), offset + e.off)
+                    mask = os.environ.get('STRESS_MASK')
+                    if mask:
+                        with open(mask, 'r+b') as f:
+                            for e in own:
+                                # 1 below the largest size where the last life did not write.
+                                below = b'\x01' * e.largest + bytes(e.length - e.largest)
+                                unwritten = e.life.translate(bytes([1, 0]) + bytes(254))
+                                may = (int.from_bytes(below, 'little') & int.from_bytes(unwritten, 'little'))
+                                may = may.to_bytes(e.length, 'little')
+                                os.pwrite(f.fileno(), may, offset + e.off)
                     history = os.environ.get('STRESS_HISTORY')
                     if history:
                         with open(history, 'a') as f:
                             for e in own:
-                                f.write('%s: %s\n' % (e.where(), '; '.join(e.history)))
+                                for number, (text, span) in enumerate(e.history):
+                                    f.write('%x %d %s %s\n' % (e.off, number, '%d %d' % span if span else '- -', text))
                 except Failure as failure:
                     print('FAIL: %s' % failure, flush=True)
                     code = 1
@@ -331,30 +364,58 @@ def run(mnt, image, served, offset, seed, seconds, workers):
     sys.exit(1 if failed else 0)
 
 
-def diff(image, device, served, offset, seed, workers):
+def check(image, mask, device, served, offset, seed, workers, history):
     extents = plan(random.Random(seed), served, workers * 6)
     with open(image, 'rb') as f:
         want = f.read()
+    with open(mask, 'rb') as f:
+        may = f.read()
     with open(device, 'rb') as f:
         got = f.read(len(want))
-    ranges = []
-    i = 0
-    while i < len(want) and len(ranges) < 20:
-        if want[i] == got[i]:
-            i += 1
+    zeros = 0
+    bad = []
+    step = 1 << 16
+    for base in range(0, len(want), step):
+        if want[base:base + step] == got[base:base + step]:
             continue
-        start = i
-        while i < len(want) and want[i] != got[i]:
-            i += 1
-        ranges.append((start, i))
-    for start, end in ranges:
-        where = 'outside every file'
+        for i in range(base, min(base + step, len(want))):
+            if want[i] == got[i]:
+                continue
+            if got[i] == 0 and may[i]:
+                zeros += 1
+            else:
+                bad.append(i)
+    print('device check: %d bytes changed to 0 where allowed, %d wrong bytes' % (zeros, len(bad)))
+    ranges = []
+    for i in bad:
+        # Bytes that are equal by chance do not split a range.
+        if ranges and i - ranges[-1][1] <= 16:
+            ranges[-1][1] = i + 1
+        else:
+            ranges.append([i, i + 1])
+    for start, end in ranges[:20]:
+        where, name, rel = 'outside every file', None, None
         for o, n, _ in extents:
             if offset + o <= start < offset + o + n:
-                where = 'file %x (length %d) at %d to %d' % (o, n, start - offset - o, end - offset - o)
-        zeros = got[start:end].count(0)
-        print('device bytes %d to %d differ (%d bytes, %d of them 0), %s; expected %s, device %s'
-              % (start, end, end - start, zeros, where, want[start:start + 16].hex(), got[start:start + 16].hex()))
+                name, rel = o, (start - offset - o, end - offset - o)
+                where = 'file %x (length %d) at %d to %d' % (o, n, rel[0], rel[1])
+        print('wrong device bytes %d to %d (%d of them 0), %s; expected %s, device %s'
+              % (start, end, got[start:end].count(0), where, want[start:start + 16].hex(),
+                 got[start:start + 16].hex()))
+        if name is None:
+            continue
+        lines = []
+        with open(history) as f:
+            for line in f:
+                off, number, a, b, text = line.rstrip('\n').split(' ', 4)
+                if int(off, 16) != name:
+                    continue
+                if text.startswith(('create', 'unlink')) or \
+                        (a != '-' and int(a) < rel[1] and int(b) > rel[0]):
+                    lines.append('  %s %s' % (number, text))
+        print('  operations of the file that touch this range or start a life (%d, the last 40):' % len(lines))
+        print('\n'.join(lines[-40:]))
+    sys.exit(1 if bad else 0)
 
 
 def main():
@@ -362,10 +423,10 @@ def main():
         mnt, image = sys.argv[2], sys.argv[3]
         served, offset, seed, seconds, workers = (int(v) for v in sys.argv[4:9])
         run(mnt, image, served, offset, seed, seconds, workers)
-    elif sys.argv[1] == 'diff':
-        image, device = sys.argv[2], sys.argv[3]
-        served, offset, seed, workers = (int(v) for v in sys.argv[4:8])
-        diff(image, device, served, offset, seed, workers)
+    elif sys.argv[1] == 'check':
+        image, mask, device = sys.argv[2:5]
+        served, offset, seed, workers = (int(v) for v in sys.argv[5:9])
+        check(image, mask, device, served, offset, seed, workers, sys.argv[9])
     else:
         sys.exit('unknown command %s' % sys.argv[1])
 
