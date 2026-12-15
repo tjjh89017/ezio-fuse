@@ -25,6 +25,7 @@ RSYNC_SPARSE_EXPECT=${RSYNC_SPARSE_EXPECT:-kept}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
 rsync --version | head -n 1
+tool_versions
 
 MIB=$((1024 * 1024))
 FC=$E2E_DIR/filecheck.py
@@ -123,9 +124,9 @@ log "=== 3. rsync --inplace --no-whole-file (small device)"
 start_fuse r3 "${DEVS[small]}" "$M" --rw
 # The first run creates the files; the second finds them and sends deltas.
 for run in 1 2; do
-	t0=$(date +%s.%N)
+	t0=$EPOCHREALTIME
 	rsync -r --inplace --no-whole-file --stats "$SMALL/src/" "$M/" > "$LOG_DIR/rsync-delta-$run.txt"
-	t1=$(date +%s.%N)
+	t1=$EPOCHREALTIME
 	grep -E 'Number of regular files transferred|Literal data|Matched data|Total bytes' \
 		"$LOG_DIR/rsync-delta-$run.txt"
 	log "delta mode run $run took $(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.1f", b - a}') s"

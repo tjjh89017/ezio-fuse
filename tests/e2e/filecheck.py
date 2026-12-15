@@ -9,6 +9,10 @@ filecheck.py plan SEED SIZE OUT_EXTENTS OUT_ZEROS
     inside them as "offset length" lines; methods cycle through METHODS
 filecheck.py zero IMAGE ZEROS
     write the zero runs into IMAGE
+filecheck.py get FILE OFFSET LENGTH
+    LENGTH bytes of FILE at OFFSET to stdout
+filecheck.py put FILE OFFSET SRC
+    write SRC into FILE at OFFSET
 filecheck.py compare-copy EXTENTS ZEROS SOURCE TARGET BEFORE SPARSE_MODE
     each extent of TARGET equals SOURCE, each byte outside the extents
     equals BEFORE. Extents of a sparse method may keep the BEFORE
@@ -85,10 +89,14 @@ def zero(image, zeros):
 
 
 def pread_all(fd, n, off):
-    data = os.pread(fd, n, off)
-    if len(data) != n:
-        sys.exit('short read at %d' % off)
-    return data
+    parts, got = [], 0
+    while got < n:
+        b = os.pread(fd, min(n - got, 1 << 24), off + got)
+        if not b:
+            sys.exit('short read at %d' % (off + got))
+        parts.append(b)
+        got += len(b)
+    return b''.join(parts)
 
 
 def compare_copy(extents, zeros, source, target, before, mode):
@@ -150,10 +158,34 @@ def compare_copy(extents, zeros, source, target, before, mode):
         sys.exit(1)
 
 
+def get(path, off, length):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        sys.stdout.buffer.write(pread_all(fd, int(length), int(off)))
+    finally:
+        os.close(fd)
+
+
+def put(path, off, src):
+    with open(src, 'rb') as f:
+        data = f.read()
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        n = os.pwrite(fd, data, int(off))
+        if n != len(data):
+            sys.exit('short write to %s' % path)
+    finally:
+        os.close(fd)
+
+
 def main():
     cmd, a = sys.argv[1], sys.argv[2:]
     if cmd == 'gen':
         gen(*a)
+    elif cmd == 'get':
+        get(*a)
+    elif cmd == 'put':
+        put(*a)
     elif cmd == 'plan':
         plan(*a)
     elif cmd == 'zero':

@@ -115,13 +115,40 @@ drop_caches() {
 }
 
 # ref_put REF OFFSET FILE: the change of a test applied to the reference.
-ref_put() {
-	dd if="$3" of="$1" bs=1M oflag=seek_bytes seek="$2" conv=notrunc status=none
-}
+# The helpers use Python, so that a tool under test (dd of BusyBox, for
+# example) does not check itself.
+ref_put() { python3 "$E2E_DIR/filecheck.py" put "$1" "$2" "$3"; }
 
 # dev_get DEV OFFSET LENGTH: bytes read from the device itself.
-dev_get() {
-	dd if="$1" bs=1M iflag=skip_bytes,count_bytes skip="$2" count="$3" status=none
+dev_get() { python3 "$E2E_DIR/filecheck.py" get "$1" "$2" "$3"; }
+
+# has_option TOOL OPTION CMD...: CMD probes OPTION of TOOL in a scratch
+# directory. A missing option is a skip, written to skips.txt; a check that
+# fails is never a skip.
+has_option() {
+	local tool=$1 opt=$2 dir
+	shift 2
+	dir=$(mktemp -d "$WORK_DIR/probe.XXXXXX")
+	printf 'probe\n' > "$dir/in"
+	if (cd "$dir" && "$@") > "$dir/out" 2>&1; then
+		rm -rf "$dir"
+		return 0
+	fi
+	log "SKIP: $tool has no $opt ($(head -n 1 "$dir/out"))"
+	echo "$tool has no $opt" >> "$LOG_DIR/skips.txt"
+	rm -rf "$dir"
+	return 1
+}
+
+# tool_versions: the tools under test and the C library.
+tool_versions() {
+	local f
+	log "cp: $(cp --version 2>&1 | head -n 1)"
+	f=$(readlink -f "$(command -v cp)")
+	log "cp is $f"
+	log "libc: $( (ldd --version 2>&1 || true) | head -n 1)"
+	[[ -r /etc/os-release ]] && log "os: $(. /etc/os-release && echo "$PRETTY_NAME")"
+	return 0
 }
 
 # check_dev DEV REF WHAT: drop the caches and compare the whole device.
