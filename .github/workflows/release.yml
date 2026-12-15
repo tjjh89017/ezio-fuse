@@ -73,11 +73,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: ezio-fuse-*
           path: dist
           merge-multiple: true
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # The licenses of Go and of the linked modules ask for their notice
+      # with a binary. The sum file below covers this file too.
+      - name: License notices
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          scripts/third-party-licenses.sh "dist/ezio-fuse-${TAG}-THIRD-PARTY-LICENSES.txt" dist/ezio-fuse-linux-*
+          cp LICENSE dist/LICENSE
       - name: SHA256 file
         env:
           TAG: ${{ github.ref_name }}

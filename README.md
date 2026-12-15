@@ -68,6 +68,23 @@ which is probably a typing error, or else for one that is not a multiple of
 - `--rw` opens the whole disk with `O_EXCL`. This fails with `EBUSY` while
   any partition of the disk is mounted.
 
+## Status
+
+This is the first release, v0.0.1. CI runs these tests on amd64 and arm64
+for each change:
+
+- Restores of a partclone torrent of an ext4 filesystem with block sizes of
+  1024 and 4096 bytes, from a seeder to a leecher on loop devices of 1 GiB.
+  The clients are libtorrent, Transmission, qBittorrent, aria2 and EZIO.
+- A Transmission or qBittorrent leecher with partial file names on must fail
+  and change no byte.
+- A whole disk with a partition table, served with `--offset`.
+- File tools (cp, dd, rsync, fio and others) on the runner and in Debian,
+  Fedora and Alpine containers, and wget, curl and aria2c over HTTP.
+- The command line: modes, errors, exclusive open, signals and umount.
+
+Not tested: real disks, disks larger than the test devices, and speed.
+
 ## Requirements
 
 - Linux with FUSE (`/dev/fuse`).
@@ -148,6 +165,27 @@ ezio-fuse as the same user, without `--allow-other`.
 
 ## Install and build
 
+### Release binary
+
+Each [release](https://github.com/tjjh89017/ezio-fuse/releases) has a static
+binary for amd64 and for arm64, named `ezio-fuse-linux-ARCH-TAG`, and a file
+`ezio-fuse-TAG-SHA256SUMS` with their checksums. For v0.0.1 on amd64:
+
+```sh
+TAG=v0.0.1
+BIN=ezio-fuse-linux-amd64-$TAG
+URL=https://github.com/tjjh89017/ezio-fuse/releases/download/$TAG
+curl -fLO "$URL/$BIN" -fLO "$URL/ezio-fuse-$TAG-SHA256SUMS"
+sha256sum --check --ignore-missing "ezio-fuse-$TAG-SHA256SUMS"
+sudo install -m 755 "$BIN" /usr/local/bin/ezio-fuse
+ezio-fuse --version
+```
+
+The release also has `LICENSE` and `ezio-fuse-TAG-THIRD-PARTY-LICENSES.txt`,
+the license notices of Go and of the modules in the binary.
+
+### From source
+
 ```sh
 go install github.com/tjjh89017/ezio-fuse/cmd/ezio-fuse@latest
 ```
@@ -225,9 +263,15 @@ and logs a warning with the name, once for each name.
 | --- | --- |
 | qBittorrent | The defaults are correct. Keep "Append .!qB extension to incomplete files" off, keep "Keep incomplete torrents in" (temporary path) off, and never use "Skip hash check" for a restore. |
 | Transmission | `"rename-partial-files": false`, `"incomplete-dir-enabled": false`, `"torrent-added-verify-mode": "full"`. |
-| aria2 (BitTorrent) | `--dir` is the save path. |
+| aria2 (BitTorrent) | `--dir` is the save path. To seed files that exist without an aria2 control file, add `--check-integrity=true`; `--seed-ratio=0.0` seeds until stopped. To restore, `--file-allocation` can be `prealloc` (the default), `none` or `falloc`. |
+| aria2c (HTTP) | `--allow-overwrite=false --auto-file-renaming=false -d MOUNT -o NAME`. |
+| rsync | `--inplace --whole-file`. Without `--inplace`, rsync writes a temporary file, which ezio-fuse refuses. |
 | wget | `-O NAME`, or `-P` with the save path. No `--no-clobber`. |
 | curl | `-o NAME`. |
+
+Transmission 4.1.1 with `rename-partial-files` on exits without a log line
+when ezio-fuse refuses the create of `NAME.part`. The ezio-fuse log has the
+warning with the refused name.
 
 Do not resume a download (`wget -c`, `curl -C -`) with a tool that
 preallocates the file: the size looks complete, and the tool skips the data.
@@ -373,3 +417,8 @@ ezio-fuse is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 2 of the License, or (at your option) any later
 version. See [LICENSE](LICENSE).
+
+The binary also contains the Go standard library, go-fuse (BSD-3-Clause),
+zerolog (MIT), golang.org/x/sys (BSD-3-Clause) and the small modules that they
+use. `scripts/third-party-licenses.sh` collects their license notices from a
+built binary; each release carries this file.
