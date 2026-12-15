@@ -23,10 +23,10 @@
 #                or part-files: a Transmission or qBittorrent leecher with
 #                partial file names on must fail and change no byte
 #
-# The swarm stays on the runner: the torrent names only the local opentracker,
-# every client has DHT, PEX, LSD, UPnP and NAT-PMP off and binds to 127.0.0.1
-# where it can, and a sampler of `ss` fails the test on any client socket
-# with a peer outside loopback.
+# The swarm stays on the runner: the torrent names only the local opentracker
+# on a dummy interface (SWARM_IP), every client has DHT, PEX, LSD, UPnP and
+# NAT-PMP off and binds to SWARM_IP where it can, and a sampler of `ss` fails
+# the test on any client socket with a peer outside loopback and SWARM_IP.
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -57,7 +57,12 @@ EZIO_BIN=${EZIO_BIN:-}
 # The partition name is the torrent name; the files are <name>/<hex offset>.
 PART=sda1
 TRACKER_PORT=6979
-TRACKER_URL="http://127.0.0.1:$TRACKER_PORT/announce"
+# The swarm address: a dummy interface with no link, so that no packet
+# leaves the runner. Transmission 4 drops loopback peers that a tracker
+# gives (is_martian_addr), so 127.0.0.1 cannot carry the swarm.
+SWARM_IP=10.234.0.1
+export SWARM_IP
+TRACKER_URL="http://$SWARM_IP:$TRACKER_PORT/announce"
 TORRENT=$WORK_DIR/$PART.torrent
 CHECKSUMS=$WORK_DIR/checksums.txt
 PY=$E2E_DIR/bt.py
@@ -157,18 +162,23 @@ mkdir -p "$WORK_DIR/tracker"
 echo "$INFO_HASH" > "$WORK_DIR/tracker/whitelist.txt"
 chmod 755 "$WORK_DIR/tracker"
 chmod 644 "$WORK_DIR/tracker/whitelist.txt"
-opentracker -i 127.0.0.1 -p "$TRACKER_PORT" -d "$WORK_DIR/tracker" -w /whitelist.txt \
+ip link add ezio-e2e type dummy
+UNDO+=("ip link del ezio-e2e")
+ip addr add "$SWARM_IP/32" dev ezio-e2e
+ip link set ezio-e2e up
+ip -brief addr show ezio-e2e
+opentracker -i "$SWARM_IP" -p "$TRACKER_PORT" -d "$WORK_DIR/tracker" -w /whitelist.txt \
 	> "$LOG_DIR/tracker.log" 2>&1 &
 TRACKER_PID=$!
 PIDS+=("$TRACKER_PID")
 tracker_up() {
 	alive "$TRACKER_PID" || die "opentracker exited"
-	(exec 3<> "/dev/tcp/127.0.0.1/$TRACKER_PORT") 2> /dev/null
+	(exec 3<> "/dev/tcp/$SWARM_IP/$TRACKER_PORT") 2> /dev/null
 }
 wait_until 20 "opentracker listens" tracker_up
 sleep 1
 ! grep -q "Can't open accesslist" "$LOG_DIR/tracker.log" || die "opentracker cannot read the whitelist"
-log "opentracker on 127.0.0.1:$TRACKER_PORT, info-hash $INFO_HASH"
+log "opentracker on $SWARM_IP:$TRACKER_PORT, info-hash $INFO_HASH"
 
 # --- 3. Target: random bytes, so that a missing write shows -------------------
 log "=== 3. target device"
@@ -206,6 +216,8 @@ write_transmission_conf() {
 	cat > "$dir/settings.json" << EOF
 {
   "download-dir": "$sp",
+  "bind-address-ipv4": "$SWARM_IP",
+  "bind-address-ipv6": "::1",
   "incomplete-dir-enabled": false,
   "rename-partial-files": $partial,
   "torrent-added-verify-mode": "full",
@@ -245,7 +257,7 @@ Accepted=true
 [BitTorrent]
 Session\Port=$port
 Session\UseRandomPort=false
-Session\InterfaceAddress=127.0.0.1
+Session\InterfaceAddress=$SWARM_IP
 Session\IPFilteringEnabled=false
 Session\AddTrackersEnabled=false
 Session\AddTrackersFromURLEnabled=false
@@ -300,10 +312,8 @@ start_client() {
 		;;
 	transmission)
 		local rpc=$((9190 + idx))
-		# Transmission 4 makes no peer or tracker connection when its bind
-		# address has no route to the internet ("Couldn't obtain source
-		# address"), so it binds to all addresses. Its query of the global
-		# address (ip4/ip6.transmissionbt.com) goes to a closed local port.
+		# Its query of the global address (ip4/ip6.transmissionbt.com) goes
+		# to a closed local port.
 		if ! grep -q 'ip4.transmissionbt.com' /etc/hosts; then
 			cp /etc/hosts "$WORK_DIR/hosts.orig"
 			UNDO+=("cp '$WORK_DIR/hosts.orig' /etc/hosts")
@@ -338,7 +348,7 @@ start_client() {
 		local verify=()
 		[[ $seed == seed ]] && verify=(--check-integrity=true)
 		aria2c --enable-rpc --rpc-listen-port="$rpc" --rpc-listen-all=false \
-			--dir="$target" --listen-port="$port" --interface=127.0.0.1 --disable-ipv6=true \
+			--dir="$target" --listen-port="$port" --interface="$SWARM_IP" --disable-ipv6=true \
 			--enable-dht=false --enable-dht6=false --bt-enable-lpd=false \
 			--enable-peer-exchange=false --bt-tracker-interval=5 \
 			"${verify[@]}" --seed-ratio=0.0 --file-allocation="$alloc" \
@@ -410,9 +420,9 @@ stop_client() {
 	cat "$LOG_DIR/netwatch-$role.txt"
 	if [[ -s $LOG_DIR/net-outside-$role.txt ]]; then
 		head -n 5 "$LOG_DIR/net-outside-$role.txt"
-		die "the $role client had a socket with a peer outside loopback"
+		die "the $role client had a socket with a peer outside loopback and $SWARM_IP"
 	fi
-	log "ok: the $role client used loopback only"
+	log "ok: the $role client used loopback and $SWARM_IP only"
 	log "stop the $role client"
 	if [[ ${CKIND[$role]} == ezio ]]; then
 		python3 "$PY" ezio-shutdown "${CEND[$role]}"

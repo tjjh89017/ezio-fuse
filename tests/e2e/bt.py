@@ -53,6 +53,10 @@ def alert_mask(lt):
 LT_WRITE_MODES = {'always_pwrite': 0, 'always_mmap_write': 1, 'auto_mmap_write': 2}
 
 
+# Address of the swarm on a dummy interface; see transfer.sh.
+SWARM_IP = os.environ.get('SWARM_IP', '127.0.0.1')
+
+
 def lt_run(torrent, save_path, port, status_file, write_mode=''):
     import libtorrent as lt
     # The bindings take the default disk I/O of the library: mmap storage
@@ -65,8 +69,8 @@ def lt_run(torrent, save_path, port, status_file, write_mode=''):
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     settings = {
-        'listen_interfaces': '127.0.0.1:%d' % int(port),
-        'outgoing_interfaces': '127.0.0.1',
+        'listen_interfaces': '%s:%d' % (SWARM_IP, int(port)),
+        'outgoing_interfaces': SWARM_IP,
         'enable_dht': False,
         'enable_lsd': False,
         'enable_upnp': False,
@@ -414,12 +418,13 @@ def check_torrent(torrent, url):
 
 
 def loopback(host):
+    """Loopback or the swarm address of the dummy interface."""
     host = host.strip('[]').split('%')[0]
-    if host in ('*', '0.0.0.0', '::', '::1'):
+    if host in ('*', '0.0.0.0', '::', '::1', SWARM_IP):
         return True
     if host.startswith('::ffff:'):
         host = host[7:]
-    return host.startswith('127.')
+    return host.startswith('127.') or host == SWARM_IP
 
 
 def netwatch(out, *pids):
