@@ -13,6 +13,46 @@ import (
 	"github.com/rs/zerolog"
 )
 
+func TestUnmount(t *testing.T) {
+	fallbackErr := errors.New("fusermount3: failed to unmount: Permission denied")
+	tests := []struct {
+		name         string
+		umountErr    error
+		wantErr      error
+		wantText     string
+		wantFallback bool
+	}{
+		{name: "umount succeeds", umountErr: nil},
+		{name: "busy", umountErr: syscall.EBUSY, wantErr: syscall.EBUSY, wantText: "a program still uses the mount"},
+		{name: "not root", umountErr: syscall.EPERM, wantErr: fallbackErr, wantFallback: true},
+		{name: "already gone", umountErr: syscall.EINVAL, wantErr: fallbackErr, wantFallback: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fellBack := false
+			umount := func(path string, flags int) error {
+				if path != "/mnt/ezio" || flags != 0 {
+					t.Errorf("umount(%q, %d), want /mnt/ezio and 0", path, flags)
+				}
+				return tt.umountErr
+			}
+			err := unmount("/mnt/ezio", umount, func() error {
+				fellBack = true
+				return fallbackErr
+			})
+			if !errors.Is(err, tt.wantErr) || (tt.wantErr == nil) != (err == nil) {
+				t.Errorf("unmount() = %v, want %v", err, tt.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("unmount() = %v, want the text %q", err, tt.wantText)
+			}
+			if fellBack != tt.wantFallback {
+				t.Errorf("fallback called = %v, want %v", fellBack, tt.wantFallback)
+			}
+		})
+	}
+}
+
 // fakeMount counts unmount calls. Each call takes its result from results,
 // and a nil result ends the mount.
 type fakeMount struct {

@@ -286,7 +286,9 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		server.Wait()
 		close(done)
 	}()
-	stop.waitUnmount(done, server.Unmount)
+	stop.waitUnmount(done, func() error {
+		return unmount(line.mountpoint, syscall.Unmount, server.Unmount)
+	})
 
 	code := exitOK
 	// The final sync also reports an error that a client fsync took first.
@@ -302,6 +304,23 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		logger.Info().Msg("unmounted and synced")
 	}
 	return code
+}
+
+// unmount calls umount(2) first, which reports the real errno. go-fuse would
+// fall back to fusermount3 after any umount error, also EBUSY as root, and
+// fusermount3 can then fail for another reason, such as an AppArmor
+// denial, which hides that a program still uses the mount. Without
+// CAP_SYS_ADMIN umount gives EPERM, and fusermount3 unmounts.
+func unmount(mountpoint string, umount func(string, int) error, fallback func() error) error {
+	err := umount(mountpoint, 0)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, syscall.EBUSY):
+		return fmt.Errorf("%w: a program still uses the mount, for example an open file or a shell in it", err)
+	default:
+		return fallback()
+	}
 }
 
 // catchSignals catches SIGINT, SIGTERM and SIGHUP until the process ends, so
