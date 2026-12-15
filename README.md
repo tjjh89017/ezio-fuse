@@ -153,8 +153,11 @@ Restore to a target disk:
 ```sh
 sudo -v
 sudo mkdir -p /mnt/ezio/sda1
+sudo chmod 0555 /mnt/ezio/sda1    # nothing can write here when not mounted
 sudo ezio-fuse --device /dev/sdb1 --rw --allow-other /mnt/ezio/sda1 &
 pid=$!
+# Wait for the log line with "mounted", then check it:
+mountpoint -q /mnt/ezio/sda1 && echo mounted
 # Add the torrent to the client with save path /mnt/ezio, and download.
 # When the download is complete, stop the client, then:
 sudo umount /mnt/ezio/sda1
@@ -172,6 +175,40 @@ is complete only when these steps succeed:
 3. Wait until ezio-fuse exits with code 0. It syncs the device before it
    exits, and any other exit code means that the restore failed.
 
+## Client settings
+
+A client must write each file of the torrent in place, under its own name,
+in the mount. ezio-fuse refuses every other name, such as `.part` or `.!qB`,
+and logs a warning with the name, once for each name.
+
+| Client | Settings |
+| --- | --- |
+| qBittorrent | The defaults are correct. Keep "Append .!qB extension to incomplete files" off, keep "Keep incomplete torrents in" (temporary path) off, and never use "Skip hash check" for a restore. |
+| Transmission | `"rename-partial-files": false`, `"incomplete-dir-enabled": false`, `"torrent-added-verify-mode": "full"`. |
+| aria2 (BitTorrent) | `--dir` is the save path. |
+| wget | `-O NAME`, or `-P` with the save path. No `--no-clobber`. |
+| curl | `-o NAME`. |
+
+Do not resume a download (`wget -c`, `curl -C -`) with a tool that
+preallocates the file: the size looks complete, and the tool skips the data.
+
+Dangers:
+
+- An option that skips the hash check reports 100% while the disk keeps its
+  old data.
+- Moving a finished download into the mount (qBittorrent temporary path,
+  Deluge "move completed", Transmission `incomplete-dir`) can skip the holes
+  of a sparse file, which then keep old disk data.
+- If ezio-fuse is not mounted, the client writes into the plain directory
+  below the mount point and also reports 100%. With the root way, make the
+  empty mount point owned by root with mode 0555, and check with
+  `mountpoint -q` before the client starts. Without root this does not
+  work, because `fusermount3` needs write access to the mount point; check
+  with `mountpoint -q` only.
+- `O_SYNC`, and the qBittorrent disk IO write modes "Write-through" and
+  "Disable OS cache", sync the whole device after each write and are very
+  slow. Keep the default write mode; ezio-fuse syncs at unmount.
+
 ## Command line
 
 ```text
@@ -183,7 +220,7 @@ ezio-fuse --help
 | Option | Meaning |
 | --- | --- |
 | `-d`, `--device PATH` | Block device or regular file to serve. Required. |
-| `-r`, `--ro`, `--read-only` | Read-only, also in the kernel (`ro`). This is the default. |
+| `-r`, `--ro`, `--read-only` | Read-only. This is the default. The device is opened read-only, and the daemon refuses each change. |
 | `-w`, `--rw`, `--read-write` | Allow writes. Only these names allow writes; `--rw=false` is read-only. |
 | `-a`, `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
 | `--debug` | Log every FUSE request. |
@@ -209,22 +246,26 @@ usage error, also a run without arguments, prints the error and
 ## Semantics
 
 "Size limit" is device size - offset: a file never reaches past the device
-end. On a read-only mount every change gives `EROFS`.
+end. A read-only mount does not use the kernel `ro` option, because a seeder
+such as Transmission opens its files `O_RDWR` to set their size. The daemon
+refuses the changes instead, and the device is open read-only.
 
 | Operation | Read-only mount | Read-write mount |
 | --- | --- | --- |
 | lookup of a valid name below the device size | the file, size = size limit | the file if a client created it, else `ENOENT` |
 | lookup of a malformed name | `ENOENT` | `ENOENT` |
 | name at or above the device size, or above `0x7fffffffffffffff` | `ENXIO` | `ENXIO` |
-| create of a valid name | `EROFS` | new file with size 0; an existing file opens, `EEXIST` with `O_EXCL` |
-| create of a malformed name | `EROFS` | `EINVAL` |
+| open `O_RDWR` or `O_WRONLY` | succeeds; each write gives `EROFS` | succeeds |
+| create of a valid name | opens the existing file; `EEXIST` with `O_EXCL` | new file with size 0; an existing file opens, `EEXIST` with `O_EXCL` |
+| create of a malformed name | `EROFS`, with a warning in the log | `EINVAL`, with a warning in the log |
 | readdir | empty | the created files in offset order, with the name used at create |
 | unlink | `EROFS` | removes the file for every spelling; the disk data stays; an open handle keeps working |
 | read | data from the device up to the size | data from the device up to the size; a range that was never written shows the old disk data |
 | write inside the device | `EROFS` | writes the device; a write past the size grows it |
 | write that crosses the device end | `EROFS` | `ENOSPC`; no byte of the request is written |
-| truncate, `O_TRUNC` | `EROFS` | sets the size; never changes disk data |
-| truncate past the device end | `EROFS` | `EFBIG` |
+| truncate to a size from 1 to the size limit | sets the size of this inode only, until the kernel forgets it | sets the size; never changes disk data |
+| truncate to 0, `O_TRUNC` | `EROFS` | sets the size to 0; never changes disk data |
+| truncate past the device end | `EFBIG` | `EFBIG` |
 | fallocate mode 0 or `KEEP_SIZE` | `EROFS` | succeeds without a write; mode 0 can grow the size |
 | fallocate past the device end | `EROFS` | `ENOSPC` |
 | fallocate punch hole, zero range and other modes | `EROFS` | `EOPNOTSUPP` |
@@ -235,8 +276,8 @@ end. On a read-only mount every change gives `EROFS`.
 | stat | mode 0444, constant times | mode 0666, constant times |
 | ioctl | not supported (`ENOTTY`); never reaches the device | the same |
 | SEEK_DATA, SEEK_HOLE | the file is all data | the same |
-| statfs | total, free and available all equal the device size | the same |
-| access | read for every user of the mount; never execute | read and write for every user of the mount; never execute |
+| statfs | total, free and available all equal the device size; no read-only flag | the same |
+| access | read for every user of the mount; write gives `EROFS`; never execute | read and write for every user of the mount; never execute |
 
 The kernel keeps attributes and the page cache for a long time, because
 ezio-fuse is the only writer. On a read-write mount it asks the daemon for
@@ -261,8 +302,9 @@ page cache to the daemon at once (write-through); the writeback cache is off.
 - The byte ranges that clients use in different files must not overlap.
   ezio-fuse takes no lock on data and cannot check this, because a name has
   no length. If ranges overlap, the page caches of the two files can differ.
-- A client that writes through a shared mmap (libtorrent 2.x) writes back
-  whole 4 KiB pages up to the file size. Only a client that extends a file
+- A client that writes through a shared mmap writes back whole 4 KiB pages
+  up to the file size. (libtorrent 2.0.12 writes with pwrite by default and
+  uses mmap to read.) Only a client that extends a file
   past its extent can overwrite the next range this way.
 - Nothing is ever zeroed. A range that a client did not write keeps the old
   disk data, also after truncate. A BitTorrent client writes every piece,
