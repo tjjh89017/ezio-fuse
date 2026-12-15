@@ -330,12 +330,11 @@ jobs:
           mkdir -p report
           dirs=()
           for d in covdata/*/; do
-            if compgen -G "$d/covmeta.*" > /dev/null; then
-              dirs+=("${d%/}")
-            else
+            compgen -G "$d/covmeta.*" > /dev/null || compgen -G "$d/*/covmeta.*" > /dev/null ||
               echo "no coverage data in ${d%/}" | tee -a "$GITHUB_STEP_SUMMARY"
-            fi
           done
+          # The user daemons of the CLI job write to a subdirectory.
+          mapfile -t dirs < <(find covdata -name 'covmeta.*' -printf '%h\n' | sort -u)
           e2e=()
           if [ "${#dirs[@]}" -gt 0 ]; then
             mkdir -p report/e2e-covdata
@@ -379,5 +378,5 @@ jobs:
             [ "$r" = success ] || ok=0
           done
           compgen -G "cover-unit/*/cover.out" > /dev/null || { echo "no unit test profile"; ok=0; }
-          compgen -G "covdata/*/covmeta.*" > /dev/null || { echo "no e2e coverage data"; ok=0; }
+          [ -n "$(find covdata -name 'covmeta.*' 2> /dev/null)" ] || { echo "no e2e coverage data"; ok=0; }
           [ "$ok" = 1 ]

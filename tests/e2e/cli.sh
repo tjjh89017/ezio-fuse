@@ -120,10 +120,22 @@ sudo -l -U "$USER1" 2>&1 | head -n 3 || true
 ls -l "$(command -v fusermount3)" "$DEV"
 # The user reaches its files only below a directory it may enter.
 chmod 755 "$WORK_DIR"
-U=$WORK_DIR/user
+# The AppArmor profile of fusermount3 (Ubuntu) allows a user mount only
+# below $HOME, /mnt, /media, /run/user/UID and /tmp.
+U=$(mktemp -d /tmp/ezio-fuse-user.XXXXXX)
+UNDO+=("rm -rf '$U'")
+chmod 755 "$U"
 mkdir -p "$U/m" "$U/m2"
 install -m 755 "$EZIO_FUSE_BIN" "$U/ezio-fuse"
 chown -R "$USER1:" "$U"
+# Coverage data of the user daemons: a directory of the user, because a
+# file of root in a sticky directory cannot be replaced.
+ROOT_COVDIR=${GOCOVERDIR:-}
+if [[ -n ${GOCOVERDIR:-} ]]; then
+	mkdir -p "$GOCOVERDIR/$USER1"
+	chown "$USER1:" "$GOCOVERDIR/$USER1"
+	export GOCOVERDIR=$GOCOVERDIR/$USER1
+fi
 ROOT_BIN=$EZIO_FUSE_BIN
 EZIO_FUSE_BIN=$U/ezio-fuse
 # as USER CMD...: run without any capability; setpriv execs, so the pid of a
@@ -218,13 +230,15 @@ check_dev "$DEV" "$WORK_DIR/before.img" "--allow-other: $USER2 reads and writes"
 cp "$WORK_DIR/fuse.conf.orig" /etc/fuse.conf
 
 # 5e. A mount point of root fails.
-mkdir -p "$WORK_DIR/rootmnt"
-chmod 755 "$WORK_DIR/rootmnt"
-start_user_fail u-rootmnt "" "$WORK_DIR/rootmnt"
-! mountpoint -q "$WORK_DIR/rootmnt" || fail "mounted on a mount point of root"
+mkdir -p "$U/rootmnt"
+chown root: "$U/rootmnt"
+chmod 755 "$U/rootmnt"
+start_user_fail u-rootmnt "" "$U/rootmnt"
+! mountpoint -q "$U/rootmnt" || fail "mounted on a mount point of root"
 log "ok: a mount point of root fails"
 FUSE_PREFIX=()
 EZIO_FUSE_BIN=$ROOT_BIN
+[[ -z $ROOT_COVDIR ]] || export GOCOVERDIR=$ROOT_COVDIR
 
 # --- 6. Signals and short options ---------------------------------------
 log "=== 6. signals and short options"
