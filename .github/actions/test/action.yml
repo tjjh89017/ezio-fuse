@@ -46,8 +46,9 @@ runs:
     - name: Test
       shell: bash
       # A hung test prints where it waits, and its FUSE connections are
-      # aborted, before the job limit ends it without a trace. The go test
-      # timeout of the deadlock passes is set past the watchdog for that.
+      # aborted, before the job limit ends it without a trace. The limit is
+      # below the go test timeout of one deadlock pass (5m), so the kernel
+      # stacks come before go test ends the process.
       env:
         TARGET: ${{ inputs.target }}
         LIMIT: ${{ inputs.limit }}
@@ -55,8 +56,7 @@ runs:
         bash .github/scripts/watchdog.sh "$LIMIT" \
           env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
           "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
-          "GOMODCACHE=$(go env GOMODCACHE)" \
-          "DEADLOCK_TIMEOUT=15m" make "$TARGET"
+          "GOMODCACHE=$(go env GOMODCACHE)" make "$TARGET"
 
     - name: Upload the coverage profile
       if: always() && inputs.target == 'test'

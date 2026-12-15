@@ -60,7 +60,7 @@ jobs:
   deadlock:
     name: Deadlock test (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +74,8 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           arch: ${{ matrix.arch }}
           target: test-deadlock
-          limit: '480'
+          # Two passes take 1.5 to 2 min with the build.
+          limit: '240'
 
   # One stable check the ruleset can require for every deadlock test cell.
   deadlock-required:
