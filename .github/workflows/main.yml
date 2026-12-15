@@ -218,6 +218,9 @@ jobs:
           - { seeder: aria2, leecher: aria2, block-size: 1024 }
           - { seeder: libtorrent, leecher: aria2, block-size: 1024, option: none }
           - { seeder: libtorrent, leecher: aria2, block-size: 1024, option: falloc }
+          # Whole disks with a partition table; ezio-fuse serves the
+          # partition with --offset on both sides.
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: whole-disk }
           # Partial file names are not hex offsets: the leecher must fail.
           - { seeder: libtorrent, leecher: transmission, block-size: 4096, option: part-files }
           - { seeder: libtorrent, leecher: qbittorrent, block-size: 4096, option: part-files }

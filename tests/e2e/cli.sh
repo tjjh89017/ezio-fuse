@@ -302,4 +302,38 @@ wait_exit "${FUSE_PID[burst]}" "$WAIT_TIMEOUT" "ezio-fuse after a burst of SIGTE
 ref_put "$WORK_DIR/before.img" $((0x100000)) "$WORK_DIR/big.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "burst of SIGTERM after a 32 MiB write"
 
+
+# --- 7. --offset ------------------------------------------------------------
+log "=== 7. --offset"
+DSIZE=$(blockdev --getsize64 "$DEV")
+# Not decimal, a hex-looking number without 0x, negative: usage errors (2).
+for bad in AABBCC 0000000000100000 -1 0x 1e3; do
+	rc=0
+	timeout 10 "$EZIO_FUSE_BIN" --device "$DEV" --offset "$bad" "$MNT" > "$LOG_DIR/offset-bad.out" 2>&1 || rc=$?
+	((rc == 2)) || fail "--offset $bad: exit code $rc, want 2"
+	! is_mounted "$MNT" || fail "--offset $bad mounted"
+	log "--offset $bad: exit code $rc: $(sed -n 1p "$LOG_DIR/offset-bad.out")"
+done
+# At or past the device end: exit 1 before the mount.
+for bad in "$DSIZE" $((DSIZE + 1)) "0x$(printf '%x' "$DSIZE")"; do
+	rc=0
+	timeout 10 "$EZIO_FUSE_BIN" --device "$DEV" --offset "$bad" "$MNT" > "$LOG_DIR/offset-end.out" 2>&1 || rc=$?
+	((rc == 1)) || fail "--offset $bad at or past the end: exit code $rc, want 1"
+	! is_mounted "$MNT" || fail "--offset $bad mounted"
+done
+log "ok: invalid --offset values are refused"
+# Valid values: decimal, hex with 0x and the short option give the same view.
+for good in 1048576 0x100000; do
+	start_fuse_args off "$MNT" --device "$DEV" --offset "$good" "$MNT"
+	got=$(stat -c %s "$MNT/0")
+	[[ $got == $((DSIZE - 1048576)) ]] || fail "--offset $good: size of 0 is $got"
+	head -c 65536 "$MNT/1000" | cmp - <(dev_get "$DEV" $((1048576 + 0x1000)) 65536) ||
+		fail "--offset $good: name 1000 does not read device byte 1048576 + 0x1000"
+	stop_fuse off TERM
+done
+start_fuse_args off "$MNT" -d "$DEV" -o $((DSIZE - 4096)) "$MNT"
+[[ $(stat -c %s "$MNT/0") == 4096 ]] || fail "-o DSIZE-4096: size of 0 is not 4096"
+stop_fuse off TERM
+log "ok: --offset 1048576, 0x100000 and -o select the served area"
+
 log "all CLI checks passed"

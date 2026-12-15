@@ -341,4 +341,24 @@ start_fuse ro2 "$DEV1" "$R" --ro
 log "ok: same data and default sizes on a read-only remount"
 stop_fuse ro2 TERM
 check_dev "$DEV1" "$REF1" "final"
+
+# --- 8. --offset that is not aligned -----------------------------------------
+log "=== 8. --offset 12345"
+OFF=12345
+start_fuse off-ro "$DEV1" "$R" --ro --offset "$OFF"
+[[ $(stat -c %s "$R/0") == $((SIZE - OFF)) ]] || fail "--offset $OFF: size of 0"
+cmp "$R/0" <(dev_get "$DEV1" "$OFF" $((SIZE - OFF))) || fail "--offset $OFF: read of 0"
+cmp "$R/3" <(dev_get "$DEV1" $((OFF + 3)) $((SIZE - OFF - 3))) || fail "--offset $OFF: read of 3"
+stop_fuse off-ro TERM
+start_fuse off-rw "$DEV1" "$M" --rw --offset "$OFF"
+step=$((step + 1))
+gen "$((SEED + step))" 70001 "$T/data"
+dd if="$T/data" of="$M/0" bs=4096 conv=notrunc status=none
+ref_put "$REF1" "$OFF" "$T/data"
+dd if="$T/data" of="$M/1000" bs=12345 conv=notrunc,fsync status=none
+ref_put "$REF1" $((OFF + 0x1000)) "$T/data"
+expect_fail ENOSPC "--offset $OFF: write past the served end" \
+	dd if="$T/data" of="$M/$(hx $((SIZE - OFF - 4096)))" bs=8192 conv=notrunc status=none
+stop_fuse off-rw TERM
+check_dev "$DEV1" "$REF1" "--offset $OFF: writes land at offset + name; no byte before $OFF changes"
 log "all file tool checks passed"

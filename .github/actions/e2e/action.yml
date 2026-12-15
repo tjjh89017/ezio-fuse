@@ -21,7 +21,7 @@ inputs:
     required: false
     default: '4096'
   option:
-    description: 'transfer: --file-allocation of an aria2 leecher, or disk_write_mode of a libtorrent leecher, or part-files; empty for the default'
+    description: 'transfer: --file-allocation of an aria2 leecher, or disk_write_mode of a libtorrent leecher, part-files or whole-disk; empty for the default'
     required: false
     default: ''
   image:

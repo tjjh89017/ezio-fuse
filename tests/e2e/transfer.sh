@@ -20,8 +20,10 @@
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
 #   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
 #                disk_write_mode of a libtorrent leecher (default: library),
-#                or part-files: a Transmission or qBittorrent leecher with
-#                partial file names on must fail and change no byte
+#                part-files: a Transmission or qBittorrent leecher with
+#                partial file names on must fail and change no byte, or
+#                whole-disk: both sides are whole disks with a partition
+#                table, and ezio-fuse serves the partition with --offset
 #
 # The swarm stays on the runner: the torrent names only the local opentracker
 # on a dummy interface (SWARM_IP), every client has DHT, PEX, LSD, UPnP and
@@ -41,6 +43,14 @@ CLIENT_OPTION=${CLIENT_OPTION:-}
 ARIA2_ALLOC=prealloc
 LT_WRITE_MODE=
 PART_FILES=0
+WHOLE_DISK=0
+# The partition of the whole-disk case starts at sector 2048, as fdisk does.
+PART_START=$((2048 * 512))
+if [[ $CLIENT_OPTION == whole-disk ]]; then
+	[[ $SEEDER != ezio && $LEECHER != ezio ]] || die "whole-disk needs ezio-fuse on both sides"
+	WHOLE_DISK=1
+	CLIENT_OPTION=
+fi
 if [[ $CLIENT_OPTION == part-files ]]; then
 	[[ $LEECHER == transmission || $LEECHER == qbittorrent ]] ||
 		die "part-files is for a Transmission or qBittorrent leecher"
@@ -117,8 +127,31 @@ fi
 
 # --- 1. Source: ext4 with fragmented files, a checksum list -------------------
 log "=== 1. source file system"
-truncate -s "${IMAGE_MIB}M" "$WORK_DIR/src.img"
-new_loop SRC_DEV "$WORK_DIR/src.img"
+# whole_disk IMAGE VAR: a partition table with one partition of IMAGE_MIB
+# at PART_START; VAR gets the whole disk, and ${VAR}_PART the partition.
+whole_disk() {
+	local img=$1 var=$2 disk part
+	echo "start=$((PART_START / 512)), size=$((IMAGE_MIB * 2048)), type=83" |
+		sfdisk -q "$img"
+	new_loop disk "$img" -P
+	part=${disk}p1
+	wait_until 20 "partition $part" test -b "$part"
+	printf -v "$var" '%s' "$disk"
+	printf -v "${var}_PART" '%s' "$part"
+	log "$img: disk $disk, partition $part at byte $PART_START"
+}
+FUSE_OFFSET=()
+if ((WHOLE_DISK)); then
+	need_cmd sfdisk
+	truncate -s "$((IMAGE_MIB + 2))M" "$WORK_DIR/src.img"
+	whole_disk "$WORK_DIR/src.img" SRC_DISK
+	SRC_DEV=$SRC_DISK_PART
+	FUSE_OFFSET=(--offset "$PART_START")
+else
+	truncate -s "${IMAGE_MIB}M" "$WORK_DIR/src.img"
+	new_loop SRC_DEV "$WORK_DIR/src.img"
+	SRC_DISK=$SRC_DEV
+fi
 mkfs.ext4 -F -q -b "$BLOCK_SIZE" -L e2e-src -E lazy_itable_init=0,lazy_journal_init=0 "$SRC_DEV"
 mkdir -p "$WORK_DIR/srcmnt"
 mount "$SRC_DEV" "$WORK_DIR/srcmnt"
@@ -182,11 +215,20 @@ log "opentracker on $SWARM_IP:$TRACKER_PORT, info-hash $INFO_HASH"
 
 # --- 3. Target: random bytes, so that a missing write shows -------------------
 log "=== 3. target device"
-random_file "$WORK_DIR/tgt.img" "$IMAGE_MIB"
-cp "$WORK_DIR/tgt.img" "$WORK_DIR/tgt.before"
+if ((WHOLE_DISK)); then
+	random_file "$WORK_DIR/tgt.img" "$((IMAGE_MIB + 2))"
+	whole_disk "$WORK_DIR/tgt.img" TGT_DISK
+	TGT_DEV=$TGT_DISK_PART
+	# The bytes before the partition and the partition itself, before.
+	dev_get "$TGT_DISK" 0 "$PART_START" > "$WORK_DIR/tgt.head"
+	dev_get "$TGT_DEV" 0 "$((IMAGE_MIB * 1048576))" > "$WORK_DIR/tgt.before"
+else
+	random_file "$WORK_DIR/tgt.img" "$IMAGE_MIB"
+	cp "$WORK_DIR/tgt.img" "$WORK_DIR/tgt.before"
+fi
 python3 "$E2E_DIR/verify.py" zeros "$TORRENT" "$SRC_DEV" "$WORK_DIR/tgt.before" $((32 * 1048576)) |
 	tee "$LOG_DIR/zeros.txt"
-new_loop TGT_DEV "$WORK_DIR/tgt.img"
+((WHOLE_DISK)) || { new_loop TGT_DEV "$WORK_DIR/tgt.img"; TGT_DISK=$TGT_DEV; }
 SRC_SHA=$(dev_sha "$SRC_DEV")
 log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 
@@ -440,7 +482,7 @@ if [[ $SEEDER == ezio ]]; then
 else
 	# Transmission and aria2 open the seed files O_RDWR and set the torrent
 	# size; the read-only mount allows both and refuses every write.
-	start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --ro
+	start_fuse seeder "$SRC_DISK" "$WORK_DIR/seed/$PART" --ro "${FUSE_OFFSET[@]}"
 	start_client seeder "$SEEDER" 1 "$WORK_DIR/seed" seed
 fi
 wait_client seeder
@@ -451,7 +493,7 @@ t0=$SECONDS
 if [[ $LEECHER == ezio ]]; then
 	start_client leecher ezio 2 "$TGT_DEV" leech
 else
-	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --rw
+	start_fuse leecher "$TGT_DISK" "$WORK_DIR/leech/$PART" --rw "${FUSE_OFFSET[@]}"
 	start_client leecher "$LEECHER" 2 "$WORK_DIR/leech" leech
 fi
 if ((PART_FILES)); then
@@ -503,6 +545,11 @@ log "=== 7. verify"
 python3 "$E2E_DIR/verify.py" compare "$TORRENT" "$SRC_DEV" "$TGT_DEV" "$WORK_DIR/tgt.before" |
 	tee "$LOG_DIR/compare.txt"
 [[ $(dev_sha "$SRC_DEV") == "$SRC_SHA" ]] || die "the seeder device changed"
+if ((WHOLE_DISK)); then
+	dev_get "$TGT_DISK" 0 "$PART_START" | cmp - "$WORK_DIR/tgt.head" ||
+		fail "a byte before the partition of the target changed"
+	log "ok: no byte before --offset changed on the target disk"
+fi
 log "ok: the seeder device did not change"
 e2fsck -fn "$TGT_DEV" > "$LOG_DIR/e2fsck-target.txt" 2>&1 || {
 	cat "$LOG_DIR/e2fsck-target.txt"
