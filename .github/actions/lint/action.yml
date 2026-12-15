@@ -9,6 +9,12 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: Show the platform
+      shell: bash
+      run: |
+        echo "kernel $(uname -r), $(uname -m), page size $(getconf PAGESIZE)"
+        grep PRETTY_NAME /etc/os-release
+
     - uses: actions/setup-go@v7
       with:
         go-version: ${{ inputs.go-version }}

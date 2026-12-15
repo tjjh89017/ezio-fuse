@@ -34,9 +34,15 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,13 +51,29 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
+  # One stable check the ruleset can require for every test cell.
+  test-required:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: test
+    if: always()
+    steps:
+      - name: All test cells passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
+          echo "test: $RESULT"
+          [ "$RESULT" = "success" ]
+
   build:
     name: Build (linux/${{ matrix.arch }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs:
       - lint
-      - test
+      - test-required
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -86,11 +108,13 @@ jobs:
         env:
           RESULT: ${{ needs.build.result }}
         run: |
+          echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
           echo "build: $RESULT"
           [ "$RESULT" = "success" ]
 
   # Modes, error codes, exclusive open and the stop paths of the daemon, with
-  # the binary of the build stage on a loop device.
+  # the binary of the build stage on a loop device. There is no
+  # ubuntu-latest label for arm64; ubuntu-26.04-arm is the newest GA one.
   e2e-cli:
     name: E2E CLI (linux/${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -112,29 +136,57 @@ jobs:
           arch: ${{ matrix.arch }}
           logs-name: e2e-logs-cli-${{ matrix.arch }}
 
+  # Integrity with ordinary file tools and no BitTorrent client, beside the
+  # transfer jobs, so that a failure points to the file system or a client.
+  e2e-fileops:
+    name: E2E file tools (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    needs: build-required
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e
+        with:
+          suite: fileops
+          arch: ${{ matrix.arch }}
+          logs-name: e2e-logs-fileops-${{ matrix.arch }}
+
   # Restore of a partclone torrent from a seeder to a leecher on 127.0.0.1.
   # A client other than ezio works through ezio-fuse; ezio is native EZIO
   # on the raw device. With 1 KiB ext4 blocks, extents and gaps end inside
   # a 4 KiB page, which catches page-sized write-back of mmap clients.
   e2e-transfer:
-    name: E2E transfer (${{ matrix.seeder }} -> ${{ matrix.leecher }}, ${{ matrix.block-size }})
-    runs-on: ubuntu-latest
+    name: E2E transfer (linux/${{ matrix.arch }}, ${{ matrix.seeder }} -> ${{ matrix.leecher }}, ${{ matrix.block-size }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 60
     needs: build-required
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
-          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
-          - { seeder: transmission, leecher: transmission, block-size: 4096 }
-          - { seeder: transmission, leecher: transmission, block-size: 1024 }
-          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }
-          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
-          - { seeder: transmission, leecher: qbittorrent, block-size: 4096 }
-          - { seeder: ezio, leecher: libtorrent, block-size: 4096 }
-          - { seeder: ezio, leecher: libtorrent, block-size: 1024 }
-          - { seeder: libtorrent, leecher: ezio, block-size: 4096 }
+          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
+          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
+          - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 4096 }
+          - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 1024 }
+          - { arch: amd64, seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }
+          - { arch: amd64, seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
+          - { arch: amd64, seeder: transmission, leecher: qbittorrent, block-size: 4096 }
+          - { arch: amd64, seeder: ezio, leecher: libtorrent, block-size: 4096 }
+          - { arch: amd64, seeder: ezio, leecher: libtorrent, block-size: 1024 }
+          - { arch: amd64, seeder: libtorrent, leecher: ezio, block-size: 4096 }
+          - { arch: arm64, seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
+          - { arch: arm64, seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
+          - { arch: arm64, seeder: transmission, leecher: transmission, block-size: 1024 }
+          - { arch: arm64, seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
+          - { arch: arm64, seeder: ezio, leecher: libtorrent, block-size: 1024 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -142,11 +194,11 @@ jobs:
       - uses: ./.github/actions/e2e
         with:
           suite: transfer
-          arch: amd64
+          arch: ${{ matrix.arch }}
           seeder: ${{ matrix.seeder }}
           leecher: ${{ matrix.leecher }}
           block-size: ${{ matrix.block-size }}
-          logs-name: e2e-logs-${{ matrix.seeder }}-${{ matrix.leecher }}-${{ matrix.block-size }}
+          logs-name: e2e-logs-${{ matrix.arch }}-${{ matrix.seeder }}-${{ matrix.leecher }}-${{ matrix.block-size }}
 
   # One stable check the ruleset can require for every e2e cell.
   e2e-required:
@@ -155,15 +207,20 @@ jobs:
     timeout-minutes: 5
     needs:
       - e2e-cli
+      - e2e-fileops
       - e2e-transfer
     if: always()
     steps:
       - name: All e2e cells passed
         env:
           CLI: ${{ needs.e2e-cli.result }}
+          FILEOPS: ${{ needs.e2e-fileops.result }}
           TRANSFER: ${{ needs.e2e-transfer.result }}
         run: |
+          echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
           echo "e2e-cli: $CLI"
+          echo "e2e-fileops: $FILEOPS"
           echo "e2e-transfer: $TRANSFER"
           [ "$CLI" = "success" ]
+          [ "$FILEOPS" = "success" ]
           [ "$TRANSFER" = "success" ]

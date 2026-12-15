@@ -27,6 +27,12 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Show the platform
+      shell: bash
+      run: |
+        echo "kernel $(uname -r), $(uname -m), page size $(getconf PAGESIZE)"
+        grep PRETTY_NAME /etc/os-release
+
     - name: Set build info
       id: build-info
       shell: bash

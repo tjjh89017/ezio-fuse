@@ -3,7 +3,7 @@ description: 'Run an end-to-end test of ezio-fuse on loop devices'
 
 inputs:
   suite:
-    description: 'cli or transfer'
+    description: 'cli, fileops or transfer'
     required: true
   arch:
     description: 'Architecture of the ezio-fuse build artifact'
@@ -27,6 +27,12 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: Show the platform
+      shell: bash
+      run: |
+        echo "kernel $(uname -r), $(uname -m), page size $(getconf PAGESIZE)"
+        grep PRETTY_NAME /etc/os-release
+
     - name: Download ezio-fuse
       uses: actions/download-artifact@v8
       with:
@@ -42,6 +48,10 @@ runs:
       run: |
         set -euo pipefail
         pkgs=(e2fsprogs fuse3 python3)
+        case "$SUITE" in
+          cli) pkgs+=(acl libcap2-bin) ;;
+          fileops) pkgs+=(fio rsync) ;;
+        esac
         if [ "$SUITE" = transfer ]; then
           pkgs+=(partclone opentracker python3-libtorrent)
           case " $SEEDER $LEECHER " in *" transmission "*)
@@ -60,7 +70,6 @@ runs:
         # The packages start system services; the test runs its own.
         sudo systemctl stop opentracker transmission-daemon 2> /dev/null || true
         ls -l /dev/fuse
-        cat /etc/os-release | grep PRETTY_NAME
         dpkg-query -W "${pkgs[@]}" || true
 
     # The torrent maker of Clonezilla and the EZIO peer come from EZIO master.
@@ -120,6 +129,9 @@ runs:
           "BLOCK_SIZE=$BLOCK_SIZE")
         case "$SUITE" in
           cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
+          fileops)
+            sudo env "${vars[@]}" bash tests/e2e/fileops.sh
+            sudo env "${vars[@]}" bash tests/e2e/rsync.sh ;;
           transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
           *) echo "unknown suite: $SUITE"; exit 1 ;;
         esac
