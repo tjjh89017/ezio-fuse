@@ -88,6 +88,49 @@ random_file() {
 
 dev_sha() { sha256sum "$1" | awk '{print $1}'; }
 
+hx() { printf '%x' "$1"; }
+
+# gen SEED LENGTH OUT: random bytes from a fixed seed.
+gen() { python3 "$E2E_DIR/filecheck.py" gen "$1" "$2" > "$3"; }
+
+drop_caches() {
+	sync
+	echo 3 > /proc/sys/vm/drop_caches
+}
+
+# ref_put REF OFFSET FILE: the change of a test applied to the reference.
+ref_put() {
+	dd if="$3" of="$1" bs=1M oflag=seek_bytes seek="$2" conv=notrunc status=none
+}
+
+# dev_get DEV OFFSET LENGTH: bytes read from the device itself.
+dev_get() {
+	dd if="$1" bs=1M iflag=skip_bytes,count_bytes skip="$2" count="$3" status=none
+}
+
+# check_dev DEV REF WHAT: drop the caches and compare the whole device.
+check_dev() {
+	drop_caches
+	if ! cmp "$1" "$2" > "$LOG_DIR/cmp.txt" 2>&1; then
+		cat "$LOG_DIR/cmp.txt"
+		cmp -l "$1" "$2" 2> /dev/null | head -n 5
+		die "after $3: the device differs from the reference"
+	fi
+	log "ok: $3 (device equals the reference)"
+}
+
+# expect_fail MESSAGE DESCRIPTION COMMAND...: the command must fail and
+# print MESSAGE.
+expect_fail() {
+	local msg=$1 desc=$2 out
+	shift 2
+	if out=$(LC_ALL=C "$@" 2>&1); then
+		die "$desc: succeeded, expected \"$msg\""
+	fi
+	grep -qF "$msg" <<< "$out" || die "$desc: expected \"$msg\", got: $out"
+	log "ok: $desc fails: $msg"
+}
+
 fuse_ready() {
 	local name=$1
 	alive "${FUSE_PID[$name]}" || die "ezio-fuse $name exited before it was mounted"
