@@ -4,6 +4,8 @@ package filesystem
 
 import (
 	"context"
+	"errors"
+	"io"
 	"sync/atomic"
 	"syscall"
 
@@ -74,8 +76,11 @@ func (n *fileNode) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall
 	return nil, fuse.FOPEN_KEEP_CACHE, 0
 }
 
-// Read clamps to the virtual size. The data comes from the device fd, which
-// go-fuse can splice into the reply.
+// Read clamps to the virtual size and fills dest completely. The kernel
+// takes a short reply as the end of the file and shrinks its file size, so
+// Read does not use go-fuse splice: on a short splice, which a pipe without
+// space for one more page gives at an offset that is not page aligned,
+// go-fuse sends the short reply.
 func (n *fileNode) Read(_ context.Context, _ fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off < 0 {
 		return nil, syscall.EINVAL
@@ -85,11 +90,11 @@ func (n *fileNode) Read(_ context.Context, _ fs.FileHandle, dest []byte, off int
 		return fuse.ReadResultData(nil), 0
 	}
 	count := min(int64(len(dest)), size-off)
-	result, err := n.filesystem.device.ReadResult(n.off+off, int(count))
-	if err != nil {
+	read, err := n.filesystem.device.ReadAt(dest[:count], n.off+off)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, toErrno(err)
 	}
-	return result, 0
+	return fuse.ReadResultData(dest[:read]), 0
 }
 
 // Write rejects a write that crosses the device end with ENOSPC before it

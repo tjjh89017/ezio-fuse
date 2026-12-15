@@ -54,6 +54,9 @@ without it, and fail instead when `CI` is set.
   `ENXIO`; truncate past the device end gives `EFBIG`; a write or fallocate
   past it gives `ENOSPC`. Check every addition for overflow.
 - A write that crosses the device end writes nothing.
+- Read fills each reply up to the clamped size. The kernel takes a short
+  READ reply as the end of the file and shrinks the file size, so Read does
+  not use go-fuse splice (`ReadResultFd`), which can send a short reply.
 - The byte ranges that clients use in different files do not overlap. The
   daemon relies on it and takes no lock on data. It cannot check it, because
   a name has no length.

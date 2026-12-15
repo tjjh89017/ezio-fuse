@@ -265,13 +265,9 @@ func TestBaseIO(t *testing.T) {
 	if _, err := d.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, head) {
 		t.Errorf("ReadAt(0) = %q, %v, want %q", buf, err, head)
 	}
-	result, err := d.ReadResult(d.Size()-int64(len(tail)), len(tail))
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, status := result.Bytes(make([]byte, len(tail)))
-	if !status.Ok() || !bytes.Equal(data, tail) {
-		t.Errorf("ReadResult at the end = %q, %v, want %q", data, status, tail)
+	end := make([]byte, len(tail))
+	if _, err := d.ReadAt(end, d.Size()-int64(len(tail))); err != nil || !bytes.Equal(end, tail) {
+		t.Errorf("ReadAt at the end = %q, %v, want %q", end, err, tail)
 	}
 
 	for _, off := range []int64{math.MaxInt64 - base + 1, math.MaxInt64} {
@@ -281,11 +277,8 @@ func TestBaseIO(t *testing.T) {
 		if _, err := d.ReadAt([]byte{1}, off); !errors.Is(err, unix.EFBIG) {
 			t.Errorf("ReadAt(%d) error = %v, want EFBIG", off, err)
 		}
-		if _, err := d.ReadResult(off, 1); !errors.Is(err, unix.EFBIG) {
-			t.Errorf("ReadResult(%d) error = %v, want EFBIG", off, err)
-		}
 	}
-	if _, err := d.ReadResult(-1, 1); !errors.Is(err, unix.EINVAL) {
-		t.Errorf("ReadResult(-1) error = %v, want EINVAL", err)
+	if _, err := d.ReadAt([]byte{1}, -1); !errors.Is(err, unix.EINVAL) {
+		t.Errorf("ReadAt(-1) error = %v, want EINVAL", err)
 	}
 }
