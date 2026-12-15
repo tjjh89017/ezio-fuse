@@ -23,15 +23,21 @@ else: no `0x` prefix, no sign, no extension. Zero padding of any width is
 allowed, so `0`, `00` and `0000000000000000` are the same file with the same
 inode, and share one page cache.
 
-| Name | Offset | Initial size |
-| --- | --- | --- |
-| `0000000000000000` | `0x0` | device size |
-| `0000000000020000` | `0x20000` | device size - `0x20000` |
-| `20000` | `0x20000` | the same file as above |
+The directory depends on the mode:
 
-Every valid name below the device size exists, but the directory lists no
-entries, because ezio-fuse does not know which offsets a client uses. The
-client sets the length of each file with truncate, as BitTorrent clients do.
+- **Read-only (seed).** Every valid name below the device size exists, and
+  its file ends at the device end. The directory lists no entries, because
+  ezio-fuse does not know which offsets a client uses.
+- **Read-write (restore).** The directory starts empty, as a download
+  directory does. A client creates each file, which starts with size 0, and
+  sets its size with write, truncate or fallocate. The directory lists the
+  created files. The list is kept in memory and is gone at unmount.
+
+| Name | Offset | Read-only size | Read-write size |
+| --- | --- | --- | --- |
+| `0000000000000000` | `0x0` | device size | 0 after create |
+| `0000000000020000` | `0x20000` | device size - `0x20000` | 0 after create |
+| `20000` | `0x20000` | the same file as above | the same file as above |
 
 ## Requirements
 
@@ -205,34 +211,37 @@ usage error, also a run without arguments, prints the error and
 "Size limit" is device size - offset: a file never reaches past the device
 end. On a read-only mount every change gives `EROFS`.
 
-| Operation | Result |
-| --- | --- |
-| lookup of a malformed name | `ENOENT` |
-| create of a malformed name | `EINVAL` |
-| name at or above the device size, or above `0x7fffffffffffffff` | `ENXIO` |
-| create of a valid name | opens the existing file; `EEXIST` with `O_EXCL` |
-| stat | size = virtual size (initially the size limit); mode 0666 (0444 read-only); constant times |
-| read | data from the device, clamped to the virtual size and the device end; 0 bytes at EOF |
-| write inside the device | writes the device; a write past the virtual size grows it |
-| write that crosses the device end | `ENOSPC`; no byte of the request is written |
-| truncate, `O_TRUNC` | sets the virtual size until unmount; never changes disk data |
-| truncate past the device end | `EFBIG` |
-| fallocate mode 0 or `KEEP_SIZE` | succeeds without a write; mode 0 can grow the virtual size |
-| fallocate past the device end | `ENOSPC` |
-| fallocate punch hole, zero range and other modes | `EOPNOTSUPP` |
-| fsync, fdatasync | syncs the device and returns its error; after one failure, every later sync fails too |
-| close | does not sync the device; the kernel first sends dirty mmap pages to the daemon |
-| chmod, chown, utimens | succeed and change nothing |
-| unlink, rename, mkdir, rmdir, symlink, link, mknod | `EPERM` |
-| ioctl | not supported (`ENOTTY`); never reaches the device |
-| SEEK_DATA, SEEK_HOLE | the file is all data |
-| readdir | empty |
-| statfs | total, free and available all equal the device size |
-| access | allowed for every user of the mount; never execute |
+| Operation | Read-only mount | Read-write mount |
+| --- | --- | --- |
+| lookup of a valid name below the device size | the file, size = size limit | the file if a client created it, else `ENOENT` |
+| lookup of a malformed name | `ENOENT` | `ENOENT` |
+| name at or above the device size, or above `0x7fffffffffffffff` | `ENXIO` | `ENXIO` |
+| create of a valid name | `EROFS` | new file with size 0; an existing file opens, `EEXIST` with `O_EXCL` |
+| create of a malformed name | `EROFS` | `EINVAL` |
+| readdir | empty | the created files in offset order, with the name used at create |
+| unlink | `EROFS` | removes the file for every spelling; the disk data stays; an open handle keeps working |
+| read | data from the device up to the size | data from the device up to the size; a range that was never written shows the old disk data |
+| write inside the device | `EROFS` | writes the device; a write past the size grows it |
+| write that crosses the device end | `EROFS` | `ENOSPC`; no byte of the request is written |
+| truncate, `O_TRUNC` | `EROFS` | sets the size; never changes disk data |
+| truncate past the device end | `EROFS` | `EFBIG` |
+| fallocate mode 0 or `KEEP_SIZE` | `EROFS` | succeeds without a write; mode 0 can grow the size |
+| fallocate past the device end | `EROFS` | `ENOSPC` |
+| fallocate punch hole, zero range and other modes | `EROFS` | `EOPNOTSUPP` |
+| fsync, fdatasync | syncs the device and returns its error | the same; after one failure, every later sync fails too |
+| close | does not sync the device | the same; the kernel first sends dirty mmap pages to the daemon |
+| chmod, chown, utimens | `EROFS` | succeed and change nothing |
+| rename, mkdir, rmdir, symlink, link, mknod | `EROFS` | `EPERM` |
+| stat | mode 0444, constant times | mode 0666, constant times |
+| ioctl | not supported (`ENOTTY`); never reaches the device | the same |
+| SEEK_DATA, SEEK_HOLE | the file is all data | the same |
+| statfs | total, free and available all equal the device size | the same |
+| access | read for every user of the mount; never execute | read and write for every user of the mount; never execute |
 
-The kernel keeps entries, attributes and the page cache for a long time,
-because ezio-fuse is the only writer. Writes go through the page cache to the
-daemon at once (write-through); the writeback cache is off.
+The kernel keeps attributes and the page cache for a long time, because
+ezio-fuse is the only writer. On a read-write mount it asks the daemon for
+each name, because create and unlink change the names. Writes go through the
+page cache to the daemon at once (write-through); the writeback cache is off.
 
 ## Safety
 
@@ -253,14 +262,20 @@ daemon at once (write-through); the writeback cache is off.
   ezio-fuse takes no lock on data and cannot check this, because a name has
   no length. If ranges overlap, the page caches of the two files can differ.
 - A client that writes through a shared mmap (libtorrent 2.x) writes back
-  whole 4 KiB pages; if a file is not a multiple of 4 KiB and the client did
-  not truncate it to its exact size, a page tail can overwrite the next range
-  with stale bytes. libtorrent 2.0 truncates each file to its torrent size
-  when it first opens it for writing, which avoids this.
-- truncate does not zero data. After a file shrinks and grows again, bytes
-  between the old and the new end can read as zeros from the page cache
-  while the disk keeps its data.
-- Sizes set with truncate last until unmount.
+  whole 4 KiB pages up to the file size. Only a client that extends a file
+  past its extent can overwrite the next range this way.
+- Nothing is ever zeroed. A range that a client did not write keeps the old
+  disk data, also after truncate. A BitTorrent client writes every piece,
+  also an all-zero one, so a complete restore leaves no such range.
+- Tools that skip zero blocks leave old disk data in place, without an
+  error. Do not use `cp --sparse=always`, `rsync --sparse` or
+  `dd conv=sparse` on a read-write mount. Use `cp --sparse=never`, because
+  cp also skips the holes of a sparse source by default.
+- After a file shrinks and grows again, bytes between the old and the new
+  end can read as zeros from the page cache while the disk keeps its data.
+- On a read-write mount the created files and their sizes last until
+  unmount. A restore cannot continue after an unmount: the client sees an
+  empty directory and downloads again.
 - Names are offsets only: no subdirectories, no temporary files and no
   rename, so a client must not use them inside the mount.
 - One ezio-fuse serves one device.

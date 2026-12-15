@@ -47,9 +47,10 @@ func (n *fileNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.SetAttrI
 		return syscall.EROFS
 	}
 	if size, hasSize := in.GetSize(); hasSize {
-		// A disk range cannot shrink or grow and is not zeroed. The size is
-		// still kept: i_size stops the kernel from writing a mapped page past
-		// the extent end, and stat must show the size that the client set.
+		// The disk is not zeroed: the client writes each byte that matters,
+		// so zeros would be written one time too many. The size is kept,
+		// because i_size stops mmap writeback past the extent end, and stat
+		// must show the size that the client set.
 		newSize, ok := toInt64(size)
 		if !ok || newSize > n.filesystem.limit(n.off) {
 			return syscall.EFBIG

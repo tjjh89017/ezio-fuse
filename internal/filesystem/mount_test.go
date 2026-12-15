@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -61,6 +62,24 @@ func mount(t *testing.T, readOnly bool) *mounted {
 
 func (m *mounted) path(name string) string {
 	return filepath.Join(m.dir, name)
+}
+
+// create creates the file name on a read-write mount and sets its size.
+func (m *mounted) create(t *testing.T, name string, size int64) {
+	t.Helper()
+	f, err := os.OpenFile(m.path(name), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatalf("create %s: %v", name, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := f.Truncate(size); err != nil {
+		t.Fatalf("truncate %s: %v", name, err)
+	}
+}
+
+// sizeLimit is the size of a file at off that ends at the device end.
+func sizeLimit(off int64) int64 {
+	return testDevSize - off
 }
 
 // checkBacking compares the device with want, and names the first byte that
@@ -149,6 +168,8 @@ func TestMountedLookupErrors(t *testing.T) {
 		want syscall.Errno
 	}{
 		{name: "zz", want: syscall.ENOENT},
+		{name: "0", want: syscall.ENOENT},
+		{name: "1000", want: syscall.ENOENT},
 		{name: "0x10", want: syscall.ENOENT},
 		{name: "-1", want: syscall.ENOENT},
 		{name: "10.bin", want: syscall.ENOENT},
@@ -192,8 +213,8 @@ func TestMountedLookupErrors(t *testing.T) {
 		t.Fatalf("O_CREAT on a valid name: %v", err)
 	}
 	_ = f.Close()
-	if size := stat(t, m.path("10")).Size; size != testDevSize-0x10 {
-		t.Errorf("size after O_CREAT = %d, want %d", size, testDevSize-0x10)
+	if size := stat(t, m.path("10")).Size; size != 0 {
+		t.Errorf("size after O_CREAT = %d, want 0", size)
 	}
 	m.checkBacking(t, m.data)
 }
@@ -210,6 +231,7 @@ func TestMountedInitialSize(t *testing.T) {
 func TestMountedOTrunc(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x1000
+	m.create(t, "1000", sizeLimit(off))
 	f, err := os.OpenFile(m.path("1000"), os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +264,8 @@ func TestMountedTruncate(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x2000
 	path := m.path("2000")
-	limit := int64(testDevSize - off)
+	limit := sizeLimit(off)
+	m.create(t, "2000", limit)
 	tests := []struct {
 		name string
 		size int64
@@ -298,6 +321,7 @@ func TestMountedTruncate(t *testing.T) {
 func TestMountedSizeAfterForget(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x2000
+	m.create(t, "2000", 0)
 	if err := os.Truncate(m.path("2000"), 777); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +337,7 @@ func TestMountedSizeAfterForget(t *testing.T) {
 			t.Errorf("size of %s = %d, want 777", name, size)
 		}
 	}
-	if got := m.filesystem.sizeOf(off).Load(); got != 777 {
+	if got := m.filesystem.createdFile(off).size.Load(); got != 777 {
 		t.Errorf("daemon size = %d, want 777", got)
 	}
 }
@@ -322,7 +346,7 @@ func TestMountedFallocate(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x3000
 	limit := int64(testDevSize - off)
-	f, err := os.OpenFile(m.path("3000"), os.O_RDWR, 0)
+	f, err := os.OpenFile(m.path("3000"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +395,7 @@ func TestMountedMmap(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x5000
 	const size = 5000
-	f, err := os.OpenFile(m.path("5000"), os.O_RDWR, 0)
+	f, err := os.OpenFile(m.path("5000"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +432,7 @@ func TestMountedMmapClose(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x7000
 	const size = 6000
-	f, err := os.OpenFile(m.path("7000"), os.O_RDWR, 0)
+	f, err := os.OpenFile(m.path("7000"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +459,7 @@ func TestMountedMmapClose(t *testing.T) {
 func TestMountedDeviceEnd(t *testing.T) {
 	m := mount(t, false)
 	const off = testDevSize - 100
-	f, err := os.OpenFile(m.path(fmt.Sprintf("%x", off)), os.O_RDWR, 0)
+	f, err := os.OpenFile(m.path(fmt.Sprintf("%x", off)), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,12 +564,12 @@ func TestMountedReadOnly(t *testing.T) {
 func TestMountedDenied(t *testing.T) {
 	m := mount(t, false)
 	path := m.path("1000")
+	m.create(t, "1000", sizeLimit(0x1000))
 	tests := []struct {
 		name string
 		op   func() error
 		want []syscall.Errno
 	}{
-		{name: "unlink", op: func() error { return syscall.Unlink(path) }, want: []syscall.Errno{syscall.EPERM}},
 		{name: "rename", op: func() error { return syscall.Rename(path, m.path("2000")) }, want: []syscall.Errno{syscall.EPERM}},
 		{name: "rename to malformed", op: func() error { return syscall.Rename(path, m.path("zz")) }, want: []syscall.Errno{syscall.EPERM}},
 		{name: "mkdir", op: func() error { return syscall.Mkdir(m.path("zz"), 0o755) }, want: []syscall.Errno{syscall.EPERM}},
@@ -576,6 +600,7 @@ func TestMountedDenied(t *testing.T) {
 // change nothing, on a file and on the root.
 func TestMountedAttributeNoOps(t *testing.T) {
 	m := mount(t, false)
+	m.create(t, "1000", 100)
 	for _, path := range []string{m.path("1000"), m.dir} {
 		before := stat(t, path)
 		ops := map[string]func() error{
@@ -602,6 +627,7 @@ func TestMountedAttributeNoOps(t *testing.T) {
 // device, and the file is all data for SEEK_DATA and SEEK_HOLE.
 func TestMountedIoctlAndSeek(t *testing.T) {
 	m := mount(t, false)
+	m.create(t, "6000", sizeLimit(0x6000))
 	f, err := os.OpenFile(m.path("6000"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -647,7 +673,7 @@ func TestMountedStatfs(t *testing.T) {
 
 func TestMountedFsync(t *testing.T) {
 	m := mount(t, false)
-	f, err := os.OpenFile(m.path("4000"), os.O_RDWR, 0)
+	f, err := os.OpenFile(m.path("4000"), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,16 +695,26 @@ func TestMountedFsync(t *testing.T) {
 
 func TestMountedReaddirAndAccess(t *testing.T) {
 	m := mount(t, false)
-	stat(t, m.path("0"))
-	stat(t, m.path("1000"))
+	for _, name := range []string{"3000", "0001", "2a"} {
+		m.create(t, name, 10)
+	}
+	stat(t, m.path("1")) // another spelling adds no entry
+	if err := syscall.Unlink(m.path("002A")); err != nil {
+		t.Fatalf("unlink 002A: %v", err)
+	}
+	m.create(t, "100", 10)
 	entries, err := os.ReadDir(m.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Errorf("readdir returned %d entries, want 0", len(entries))
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
 	}
-	if err := unix.Access(m.path("1000"), unix.R_OK|unix.W_OK); err != nil {
+	if got := strings.Join(names, " "); got != "0001 100 3000" {
+		t.Errorf("readdir = %q, want the created names in offset order", got)
+	}
+	if err := unix.Access(m.path("3000"), unix.R_OK|unix.W_OK); err != nil {
 		t.Errorf("access(R_OK|W_OK) = %v", err)
 	}
 	if err := unix.Access(m.dir, unix.R_OK|unix.W_OK|unix.X_OK); err != nil {
@@ -686,9 +722,161 @@ func TestMountedReaddirAndAccess(t *testing.T) {
 	}
 }
 
+func TestMountedCreateExclusive(t *testing.T) {
+	m := mount(t, false)
+	exclusive := os.O_CREATE | os.O_EXCL | os.O_RDWR
+	f, err := os.OpenFile(m.path("1000"), exclusive, 0o644)
+	if err != nil {
+		t.Fatalf("first O_EXCL create: %v", err)
+	}
+	_ = f.Close()
+	for _, name := range []string{"1000", "01000"} {
+		f, err := os.OpenFile(m.path(name), exclusive, 0o644)
+		if err == nil {
+			_ = f.Close()
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			t.Errorf("O_EXCL create of %s = %v, want EEXIST", name, err)
+		}
+	}
+}
+
+// TestMountedUnlinkAndCreate unlinks a file under one spelling and creates
+// it again under the same and under another spelling. The new file must
+// start empty and must not show the page cache of the old one.
+func TestMountedUnlinkAndCreate(t *testing.T) {
+	m := mount(t, false)
+	const off = 0x5000
+	old := bytes.Repeat([]byte{0x11}, 6000)
+	fresh := bytes.Repeat([]byte{0x22}, 6000)
+	for _, spellings := range [][2]string{{"5000", "5000"}, {"0005000", "5000"}} {
+		created, again := spellings[0], spellings[1]
+		f, err := os.OpenFile(m.path(created), os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(old, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Fill the page cache of the old inode.
+		if _, err := f.ReadAt(make([]byte, len(old)), 0); err != nil {
+			t.Fatal(err)
+		}
+		inode := stat(t, m.path("5")).Ino
+		if err := syscall.Unlink(m.path("05000")); err != nil {
+			t.Fatalf("unlink: %v", err)
+		}
+		for _, name := range []string{created, again, "5"} {
+			var st syscall.Stat_t
+			if err := syscall.Stat(m.path(name), &st); !errors.Is(err, syscall.ENOENT) {
+				t.Errorf("stat %s after unlink = %v, want ENOENT", name, err)
+			}
+		}
+		// The open handle keeps working.
+		if _, err := f.ReadAt(make([]byte, 10), 0); err != nil {
+			t.Errorf("read through the unlinked handle: %v", err)
+		}
+		_ = f.Close()
+
+		// Change the disk behind the page cache of the old inode.
+		backing, err := os.OpenFile(m.backing, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backing.WriteAt(fresh, off); err != nil {
+			t.Fatal(err)
+		}
+		_ = backing.Close()
+
+		m.create(t, again, 0)
+		if size := stat(t, m.path(again)).Size; size != 0 {
+			t.Errorf("size of the new file = %d, want 0", size)
+		}
+		if got := stat(t, m.path(again)).Ino; got != inode {
+			t.Errorf("inode number = %d, want %d: it comes from the offset", got, inode)
+		}
+		if err := os.Truncate(m.path(again), int64(len(fresh))); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(m.path(again))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, fresh) {
+			t.Error("the new file shows old page cache data")
+		}
+		if err := syscall.Unlink(m.path(again)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestMountedUnwrittenRead reads a range below the size that no client
+// wrote.
+func TestMountedUnwrittenRead(t *testing.T) {
+	m := mount(t, false)
+	const off = 0x8000
+	m.create(t, "8000", 5000)
+	got, err := os.ReadFile(m.path("8000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, m.data[off:off+5000]) {
+		t.Error("an unwritten range does not show the disk data")
+	}
+}
+
+// TestMountedCreateUnlinkRace creates, writes, reads and unlinks files from
+// many goroutines, with several spellings of each offset.
+func TestMountedCreateUnlinkRace(t *testing.T) {
+	m := mount(t, false)
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Go(func() {
+			off := int64(worker) * 0x10000
+			payload := bytes.Repeat([]byte{byte(worker + 1)}, 3000)
+			for round := range 20 {
+				name := fmt.Sprintf("%0*x", 1+round%8, off)
+				f, err := os.OpenFile(m.path(name), os.O_CREATE|os.O_RDWR, 0o644)
+				if err != nil {
+					t.Errorf("create %s: %v", name, err)
+					return
+				}
+				if _, err := f.WriteAt(payload, int64(round)); err != nil {
+					t.Errorf("write %s: %v", name, err)
+				}
+				buf := make([]byte, len(payload))
+				if _, err := f.ReadAt(buf, int64(round)); err != nil || !bytes.Equal(buf, payload) {
+					t.Errorf("read back %s: %v", name, err)
+				}
+				_ = f.Close()
+				// Another goroutine looks up the same offset meanwhile.
+				_, _ = os.Stat(m.path(fmt.Sprintf("%x", off)))
+				if err := syscall.Unlink(m.path(name)); err != nil {
+					t.Errorf("unlink %s: %v", name, err)
+				}
+			}
+		})
+		wg.Go(func() {
+			for range 50 {
+				_, _ = os.ReadDir(m.dir)
+				_, _ = os.Stat(m.path(fmt.Sprintf("%08x", int64(worker)*0x10000)))
+			}
+		})
+	}
+	wg.Wait()
+	entries, err := os.ReadDir(m.dir)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("readdir after the race = %d entries, %v, want 0", len(entries), err)
+	}
+}
+
 func TestMountedConcurrentWrites(t *testing.T) {
 	m := mount(t, false)
 	writes, growOff, growEnd := concurrentPlan()
+	for _, w := range writes {
+		m.create(t, fmt.Sprintf("%x", w.off), sizeLimit(w.off))
+	}
 	if err := os.Truncate(m.path(fmt.Sprintf("%x", growOff)), 0); err != nil {
 		t.Fatal(err)
 	}

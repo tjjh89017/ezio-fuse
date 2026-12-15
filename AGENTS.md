@@ -37,8 +37,15 @@ without it, and fail instead when `CI` is set.
 - No torrent knowledge: no `.torrent`, no manifest, no file list. The daemon
   only opens, reads and writes files whose name is a hex number.
 - Physical offset = offset from the name + file offset.
-- Every name with the same value maps to the same inode (`0`, `00`, ...), and
-  all nodes of one offset share one virtual size for the whole mount.
+- Every name with the same value maps to the same inode (`0`, `00`, ...),
+  and all nodes of one file share one state, so Read and Write take no lock.
+- Read-only mount: every valid name below the device size exists, ends at
+  the device end, and readdir is empty.
+- Read-write mount: starts empty. A table in memory holds the files that a
+  client created (size 0 at create). unlink removes a file for every
+  spelling and never changes disk data. A file created again gets a new
+  generation, so the kernel sees a new inode without the old page cache.
+  Entry timeout is 0, so the kernel asks the daemon for each name.
 - Errors on overflow: a malformed name gives `ENOENT` (lookup) or `EINVAL`
   (create); an offset at or above the device size, or above int64, gives
   `ENXIO`; truncate past the device end gives `EFBIG`; a write or fallocate
@@ -48,8 +55,8 @@ without it, and fail instead when `CI` is set.
   daemon relies on it and takes no lock on data. It cannot check it, because
   a name has no length.
 - truncate, chmod, chown, utimens and fallocate (mode 0, `KEEP_SIZE`) never
-  change disk data; unlink, rename, mkdir, rmdir, symlink, link and mknod
-  give `EPERM`. Read-only gives `EROFS` for every change.
+  change disk data; rename, mkdir, rmdir, symlink, link and mknod give
+  `EPERM`. Read-only gives `EROFS` for every change.
 - fsync syncs the device and returns the error. The first sync error is kept,
   so the final sync at unmount fails too and the daemon exits non-zero.
 - Constant mtime, long cache timeouts, write-through I/O, no writeback cache.

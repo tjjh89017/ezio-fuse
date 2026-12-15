@@ -6,10 +6,13 @@
 package filesystem
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -23,8 +26,8 @@ import (
 )
 
 const (
-	// The daemon is the only writer, so the kernel can keep entries and
-	// attributes for a long time.
+	// The daemon is the only writer, so the kernel can keep attributes, and
+	// on a read-only mount also entries, for a long time.
 	cacheTimeout = 24 * time.Hour
 
 	// Inode 0 is invalid and inode 1 is the root, so file inodes start at 2.
@@ -40,8 +43,8 @@ type Config struct {
 	Debug      bool
 }
 
-// FS holds the state that outlives the kernel inodes: the device and the
-// virtual size of each file that was resized.
+// FS holds the device and, on a read-write mount, the files that a client
+// created. Both outlive the kernel inodes.
 type FS struct {
 	device   *blockdev.Device
 	config   Config
@@ -55,10 +58,24 @@ type FS struct {
 	// root is the mounted root directory.
 	root *rootNode
 
-	// sizes maps an offset to its *atomic.Int64 virtual size. An entry is
-	// never removed, so every node of one offset shares one size, also after
-	// the kernel forgets the inode.
-	sizes sync.Map
+	// mu guards files and generation, not the file data.
+	mu sync.Mutex
+	// files maps an offset to the file that a client created there. It is
+	// used only on a read-write mount and is gone at unmount.
+	files map[int64]*fileState
+	// generation numbers the created files, so that a file created again
+	// after an unlink is a new kernel inode, without the old page cache.
+	generation uint64
+}
+
+// fileState is one file. Every node of the file holds the same state, so
+// Read and Write use it without a lock.
+type fileState struct {
+	off int64
+	// name is the spelling that the client used at create.
+	name       string
+	generation uint64
+	size       atomic.Int64
 }
 
 // New returns the filesystem for device. It is read-only when config asks
@@ -72,6 +89,7 @@ func New(device *blockdev.Device, config Config) *FS {
 		uid:       uint32(os.Getuid()),
 		gid:       uint32(os.Getgid()),
 		fixedTime: time.Now(),
+		files:     make(map[int64]*fileState),
 	}
 }
 
@@ -92,15 +110,21 @@ func (f *FS) Mount(mountpoint string) (*fuse.Server, error) {
 			DirectMount: true,
 			Debug:       f.config.Debug,
 		},
-		EntryTimeout:    &timeout,
-		AttrTimeout:     &timeout,
-		NegativeTimeout: &timeout,
-		UID:             f.uid,
-		GID:             f.gid,
+		AttrTimeout: &timeout,
+		UID:         f.uid,
+		GID:         f.gid,
 	}
 	if f.readOnly {
+		// The names never change, so the kernel can keep every entry.
+		options.EntryTimeout = &timeout
+		options.NegativeTimeout = &timeout
 		options.Options = []string{"ro"}
 		options.DirectMountFlags = syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_RDONLY
+	} else {
+		// Create and unlink change names, and one unlink removes every
+		// spelling of an offset, so the kernel must ask each time.
+		zero := time.Duration(0)
+		options.EntryTimeout = &zero
 	}
 	f.root = &rootNode{filesystem: f}
 	return fs.Mount(mountpoint, f.root, options)
@@ -132,16 +156,51 @@ func (f *FS) limit(off int64) int64 {
 	return f.device.Size() - off
 }
 
-// sizeOf returns the shared virtual size of the file at off. It starts at
-// the default size, device size - offset.
-func (f *FS) sizeOf(off int64) *atomic.Int64 {
-	if size, ok := f.sizes.Load(off); ok {
-		return size.(*atomic.Int64)
+// readOnlyFile returns the file at off on a read-only mount: it ends at the
+// device end and never changes.
+func (f *FS) readOnlyFile(off int64) *fileState {
+	file := &fileState{off: off}
+	file.size.Store(f.limit(off))
+	return file
+}
+
+// createdFile returns the file that a client created at off, or nil.
+func (f *FS) createdFile(off int64) *fileState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.files[off]
+}
+
+// create adds an empty file at off. When a file exists there already, it
+// returns that file and true.
+func (f *FS) create(off int64, name string) (*fileState, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if file, ok := f.files[off]; ok {
+		return file, true
 	}
-	fresh := new(atomic.Int64)
-	fresh.Store(f.limit(off))
-	size, _ := f.sizes.LoadOrStore(off, fresh)
-	return size.(*atomic.Int64)
+	f.generation++
+	file := &fileState{off: off, name: name, generation: f.generation}
+	f.files[off] = file
+	return file, false
+}
+
+// remove drops the file at off from the table and reports if it was there.
+func (f *FS) remove(off int64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.files[off]
+	delete(f.files, off)
+	return ok
+}
+
+// createdFiles returns the created files in offset order.
+func (f *FS) createdFiles() []*fileState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	files := slices.Collect(maps.Values(f.files))
+	slices.SortFunc(files, func(a, b *fileState) int { return cmp.Compare(a.off, b.off) })
+	return files
 }
 
 // growSize raises size to end, and never lowers it.
@@ -154,9 +213,9 @@ func growSize(size *atomic.Int64, end int64) {
 	}
 }
 
-// node returns a file node for off. Nodes of one offset share the size.
-func (f *FS) node(off int64) *fileNode {
-	return &fileNode{filesystem: f, off: off, size: f.sizeOf(off)}
+// node returns a file node for file.
+func (f *FS) node(file *fileState) *fileNode {
+	return &fileNode{filesystem: f, off: file.off, size: &file.size}
 }
 
 func (f *FS) fileAttributes(off, virtualSize int64, attr *fuse.Attr) {
@@ -231,9 +290,12 @@ func toErrno(err error) syscall.Errno {
 	return syscall.EIO
 }
 
-func (f *FS) newFile(ctx context.Context, parent *fs.Inode, off int64) *fs.Inode {
-	return parent.NewInode(ctx, f.node(off), fs.StableAttr{
+// newFile returns the inode of file. The generation makes a file that was
+// created again a new inode, while all spellings of one file share one.
+func (f *FS) newFile(ctx context.Context, parent *fs.Inode, file *fileState) *fs.Inode {
+	return parent.NewInode(ctx, f.node(file), fs.StableAttr{
 		Mode: syscall.S_IFREG,
-		Ino:  fileInode(off),
+		Ino:  fileInode(file.off),
+		Gen:  file.generation,
 	})
 }

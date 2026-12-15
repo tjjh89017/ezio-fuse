@@ -10,8 +10,9 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-// rootNode is the only directory. Every valid name below the device size
-// exists in it, but it lists no entries.
+// rootNode is the only directory. On a read-only mount every valid name
+// below the device size exists, and the directory lists nothing. On a
+// read-write mount it holds the files that a client created.
 type rootNode struct {
 	fs.Inode
 	filesystem *FS
@@ -41,12 +42,18 @@ func (r *rootNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	if errno != 0 {
 		return nil, errno
 	}
-	r.filesystem.fileAttributes(off, r.filesystem.sizeOf(off).Load(), &out.Attr)
-	return r.filesystem.newFile(ctx, &r.Inode, off), 0
+	var file *fileState
+	if r.filesystem.readOnly {
+		file = r.filesystem.readOnlyFile(off)
+	} else if file = r.filesystem.createdFile(off); file == nil {
+		return nil, syscall.ENOENT
+	}
+	r.filesystem.fileAttributes(off, file.size.Load(), &out.Attr)
+	return r.filesystem.newFile(ctx, &r.Inode, file), 0
 }
 
-// Create is reached only for a name that lookup did not find, so it opens
-// the existing file for a valid name and rejects a malformed name.
+// Create adds an empty file. A file that exists under another spelling is
+// opened, as open(2) does without O_EXCL.
 func (r *rootNode) Create(
 	ctx context.Context, name string, flags, _ uint32, out *fuse.EntryOut,
 ) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -60,22 +67,33 @@ func (r *rootNode) Create(
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
-	if flags&syscall.O_EXCL != 0 {
-		return nil, nil, 0, syscall.EEXIST
+	file, existed := r.filesystem.create(off, name)
+	if existed {
+		if flags&syscall.O_EXCL != 0 {
+			return nil, nil, 0, syscall.EEXIST
+		}
+		// The kernel skips O_TRUNC for a file that create returned.
+		if flags&syscall.O_TRUNC != 0 {
+			file.size.Store(0)
+		}
 	}
-	// The kernel skips O_TRUNC for a file that create returned.
-	size := r.filesystem.sizeOf(off)
-	if flags&syscall.O_TRUNC != 0 {
-		size.Store(0)
-	}
-	r.filesystem.fileAttributes(off, size.Load(), &out.Attr)
-	return r.filesystem.newFile(ctx, &r.Inode, off), nil, fuse.FOPEN_KEEP_CACHE, 0
+	r.filesystem.fileAttributes(off, file.size.Load(), &out.Attr)
+	return r.filesystem.newFile(ctx, &r.Inode, file), nil, fuse.FOPEN_KEEP_CACHE, 0
 }
 
-// Readdir lists nothing: the filesystem does not know which offsets a
-// client uses.
+// Readdir lists the created files in offset order. A read-only mount lists
+// nothing: it does not know which offsets a client uses.
 func (r *rootNode) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
-	return fs.NewListDirStream(nil), 0
+	files := r.filesystem.createdFiles()
+	entries := make([]fuse.DirEntry, 0, len(files))
+	for _, file := range files {
+		entries = append(entries, fuse.DirEntry{
+			Name: file.name,
+			Mode: syscall.S_IFREG,
+			Ino:  fileInode(file.off),
+		})
+	}
+	return fs.NewListDirStream(entries), 0
 }
 
 func (r *rootNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -131,22 +149,33 @@ func (r *rootNode) Link(context.Context, fs.InodeEmbedder, string, *fuse.EntryOu
 	return nil, r.filesystem.deny()
 }
 
-// Unlink must be defined: the go-fuse default reports success.
-func (r *rootNode) Unlink(context.Context, string) syscall.Errno {
-	// Success would tell the client that the name is gone or changed,
-	// which is false: every valid name always exists.
-	return r.filesystem.deny()
+// Unlink removes the file from the table. It must be defined: the go-fuse
+// default reports success.
+func (r *rootNode) Unlink(_ context.Context, name string) syscall.Errno {
+	if r.filesystem.readOnly {
+		return syscall.EROFS
+	}
+	off, errno := r.filesystem.resolve(name)
+	if errno != 0 {
+		return errno
+	}
+	// The name is really gone, for every spelling; the disk blocks stay.
+	// An open handle keeps its own state, so it works on as POSIX expects.
+	if !r.filesystem.remove(off) {
+		return syscall.ENOENT
+	}
+	return 0
 }
 
 // Rmdir must be defined: the go-fuse default reports success.
 func (r *rootNode) Rmdir(context.Context, string) syscall.Errno {
-	// Success would tell the client that the name is gone or changed,
-	// which is false: every valid name always exists.
+	// Success would tell the client that a directory is gone, which is
+	// false: there are no directories.
 	return r.filesystem.deny()
 }
 
 func (r *rootNode) Rename(context.Context, string, fs.InodeEmbedder, string, uint32) syscall.Errno {
-	// Success would tell the client that the name is gone or changed,
-	// which is false: every valid name always exists.
+	// A name is an offset, so a file cannot move to another name; success
+	// would tell the client that it did.
 	return r.filesystem.deny()
 }

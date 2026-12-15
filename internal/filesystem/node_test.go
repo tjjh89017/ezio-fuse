@@ -4,10 +4,12 @@ package filesystem
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -46,6 +48,18 @@ func newTestFS(t *testing.T, readOnly bool) (*FS, string, []byte) {
 	}
 	t.Cleanup(func() { _ = device.Close() })
 	return New(device, Config{ReadOnly: readOnly}), path, data
+}
+
+// fullFile returns the file at off with the size limit, as a read-only
+// mount shows it, or as a client creates it on a read-write mount and
+// truncates it to the device end.
+func fullFile(filesystem *FS, off int64) *fileState {
+	if filesystem.readOnly {
+		return filesystem.readOnlyFile(off)
+	}
+	file, _ := filesystem.create(off, fmt.Sprintf("%x", off))
+	file.size.Store(filesystem.limit(off))
+	return file
 }
 
 func readBacking(t *testing.T, path string) []byte {
@@ -118,7 +132,7 @@ func TestSetattr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filesystem, path, before := newTestFS(t, tt.readOnly)
-			n := filesystem.node(off)
+			n := filesystem.node(fullFile(filesystem, off))
 			var out fuse.AttrOut
 			errno := n.Setattr(t.Context(), nil, &tt.in, &out)
 			if errno != tt.wantErrno {
@@ -173,14 +187,15 @@ func TestAllocate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filesystem, path, before := newTestFS(t, tt.readOnly)
+			file := fullFile(filesystem, off)
 			if tt.truncateTo >= 0 {
-				filesystem.sizeOf(off).Store(tt.truncateTo)
+				file.size.Store(tt.truncateTo)
 			}
-			n := filesystem.node(off)
+			n := filesystem.node(file)
 			if errno := n.Allocate(t.Context(), nil, tt.off, tt.size, tt.mode); errno != tt.wantErrno {
 				t.Fatalf("Allocate() = %v, want %v", errno, tt.wantErrno)
 			}
-			if got := filesystem.sizeOf(off).Load(); got != tt.wantSize {
+			if got := file.size.Load(); got != tt.wantSize {
 				t.Errorf("size after Allocate() = %d, want %d", got, tt.wantSize)
 			}
 			if !bytes.Equal(readBacking(t, path), before) {
@@ -216,10 +231,11 @@ func TestWrite(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filesystem, path, before := newTestFS(t, tt.readOnly)
+			file := fullFile(filesystem, off)
 			if tt.truncateTo >= 0 {
-				filesystem.sizeOf(off).Store(tt.truncateTo)
+				file.size.Store(tt.truncateTo)
 			}
-			n := filesystem.node(off)
+			n := filesystem.node(file)
 			data := bytes.Repeat([]byte{0x5a}, tt.length)
 			written, errno := n.Write(t.Context(), nil, data, tt.at)
 			if errno != tt.wantErrno {
@@ -235,7 +251,7 @@ func TestWrite(t *testing.T) {
 			if !bytes.Equal(readBacking(t, path), want) {
 				t.Error("device data differs: a neighbor byte changed or a rejected write was written")
 			}
-			if got := filesystem.sizeOf(off).Load(); got != tt.wantSize {
+			if got := file.size.Load(); got != tt.wantSize {
 				t.Errorf("size after Write() = %d, want %d", got, tt.wantSize)
 			}
 		})
@@ -262,10 +278,11 @@ func TestRead(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filesystem, _, data := newTestFS(t, false)
+			file := fullFile(filesystem, off)
 			if tt.truncateTo >= 0 {
-				filesystem.sizeOf(off).Store(tt.truncateTo)
+				file.size.Store(tt.truncateTo)
 			}
-			n := filesystem.node(off)
+			n := filesystem.node(file)
 			res, errno := n.Read(t.Context(), nil, make([]byte, tt.length), tt.at)
 			if errno != 0 {
 				t.Fatalf("Read() errno = %v", errno)
@@ -308,7 +325,7 @@ func TestAccess(t *testing.T) {
 			if tt.isDirectory {
 				errno = (&rootNode{filesystem: filesystem}).Access(t.Context(), tt.mask)
 			} else {
-				errno = filesystem.node(0).Access(t.Context(), tt.mask)
+				errno = filesystem.node(filesystem.readOnlyFile(0)).Access(t.Context(), tt.mask)
 			}
 			if errno != tt.wantErrno {
 				t.Errorf("Access(%#o) = %v, want %v", tt.mask, errno, tt.wantErrno)
@@ -321,6 +338,7 @@ func TestCreateErrors(t *testing.T) {
 	tests := []struct {
 		name      string
 		readOnly  bool
+		created   bool
 		file      string
 		flags     uint32
 		wantErrno syscall.Errno
@@ -329,12 +347,16 @@ func TestCreateErrors(t *testing.T) {
 		{name: "prefix", file: "0x10", flags: syscall.O_CREAT, wantErrno: syscall.EINVAL},
 		{name: "past device end", file: "1004d2", flags: syscall.O_CREAT, wantErrno: syscall.ENXIO},
 		{name: "int64 overflow", file: "ffffffffffffffff", flags: syscall.O_CREAT, wantErrno: syscall.ENXIO},
-		{name: "exclusive", file: "0", flags: syscall.O_CREAT | syscall.O_EXCL, wantErrno: syscall.EEXIST},
+		{name: "exclusive on a created file", created: true, file: "0", flags: syscall.O_CREAT | syscall.O_EXCL, wantErrno: syscall.EEXIST},
+		{name: "exclusive on another spelling", created: true, file: "000", flags: syscall.O_CREAT | syscall.O_EXCL, wantErrno: syscall.EEXIST},
 		{name: "read-only", readOnly: true, file: "0", flags: syscall.O_CREAT, wantErrno: syscall.EROFS},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filesystem, _, _ := newTestFS(t, tt.readOnly)
+			if tt.created {
+				filesystem.create(0, "0")
+			}
 			r := &rootNode{filesystem: filesystem}
 			var out fuse.EntryOut
 			_, _, _, errno := r.Create(t.Context(), tt.file, tt.flags, 0o644, &out)
@@ -358,13 +380,12 @@ func TestDeniedRootOps(t *testing.T) {
 		_, mkdir := r.Mkdir(ctx, "d", 0o755, &entry)
 		_, mknod := r.Mknod(ctx, "n", syscall.S_IFIFO|0o644, 0, &entry)
 		_, symlink := r.Symlink(ctx, "0", "s", &entry)
-		_, link := r.Link(ctx, filesystem.node(0), "l", &entry)
+		_, link := r.Link(ctx, filesystem.node(filesystem.readOnlyFile(0)), "l", &entry)
 		got := map[string]syscall.Errno{
 			"mkdir":   mkdir,
 			"mknod":   mknod,
 			"symlink": symlink,
 			"link":    link,
-			"unlink":  r.Unlink(ctx, "0"),
 			"rmdir":   r.Rmdir(ctx, "0"),
 			"rename":  r.Rename(ctx, "0", r, "1", 0),
 		}
@@ -447,13 +468,17 @@ func concurrentPlan() ([]concurrentWrite, int64, int64) {
 func TestConcurrentWrites(t *testing.T) {
 	filesystem, path, before := newTestFS(t, false)
 	writes, growOff, growEnd := concurrentPlan()
-	filesystem.sizeOf(growOff).Store(0)
+	files := map[int64]*fileState{}
+	for _, w := range writes {
+		files[w.off] = fullFile(filesystem, w.off)
+	}
+	files[growOff].size.Store(0)
 
 	var wg sync.WaitGroup
 	for _, w := range writes {
 		wg.Go(func() {
-			// A new node per write: nodes of one offset share the size.
-			n := filesystem.node(w.off)
+			// A new node per write: nodes of one file share the size.
+			n := filesystem.node(files[w.off])
 			if written, errno := n.Write(t.Context(), nil, w.payload, w.at); errno != 0 || int(written) != len(w.payload) {
 				t.Errorf("Write(%#x+%d) = %d, %v", w.off, w.at, written, errno)
 			}
@@ -468,10 +493,75 @@ func TestConcurrentWrites(t *testing.T) {
 	if !bytes.Equal(readBacking(t, path), want) {
 		t.Error("device data differs after concurrent writes")
 	}
-	if got := filesystem.sizeOf(growOff).Load(); got != growEnd {
+	if got := files[growOff].size.Load(); got != growEnd {
 		t.Errorf("size after concurrent growth = %d, want %d", got, growEnd)
 	}
-	if got := filesystem.sizeOf(0).Load(); got != testDevSize {
+	if got := files[0].size.Load(); got != testDevSize {
 		t.Errorf("size of the untouched file = %d, want %d", got, testDevSize)
+	}
+}
+
+func TestUnlink(t *testing.T) {
+	tests := []struct {
+		name      string
+		readOnly  bool
+		created   []string
+		unlink    string
+		wantErrno syscall.Errno
+		wantLeft  int
+	}{
+		{name: "created", created: []string{"1000", "2000"}, unlink: "1000", wantLeft: 1},
+		{name: "other spelling", created: []string{"0000"}, unlink: "0", wantLeft: 0},
+		{name: "not created", created: []string{"1000"}, unlink: "2000", wantErrno: syscall.ENOENT, wantLeft: 1},
+		{name: "malformed", unlink: "zz", wantErrno: syscall.ENOENT},
+		{name: "past device end", unlink: "1004d2", wantErrno: syscall.ENXIO},
+		{name: "read-only", readOnly: true, unlink: "0", wantErrno: syscall.EROFS},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filesystem, path, before := newTestFS(t, tt.readOnly)
+			for _, name := range tt.created {
+				off, _ := parseName(name)
+				file, _ := filesystem.create(off, name)
+				file.size.Store(100)
+			}
+			r := &rootNode{filesystem: filesystem}
+			if errno := r.Unlink(t.Context(), tt.unlink); errno != tt.wantErrno {
+				t.Fatalf("Unlink(%q) = %v, want %v", tt.unlink, errno, tt.wantErrno)
+			}
+			if got := len(filesystem.createdFiles()); got != tt.wantLeft {
+				t.Errorf("%d files left, want %d", got, tt.wantLeft)
+			}
+			if !bytes.Equal(readBacking(t, path), before) {
+				t.Error("Unlink() changed the device data")
+			}
+		})
+	}
+}
+
+func TestCreateTable(t *testing.T) {
+	filesystem, _, _ := newTestFS(t, false)
+	first, existed := filesystem.create(0x10, "0010")
+	if existed || first.size.Load() != 0 || first.name != "0010" {
+		t.Fatalf("create() = %+v, %v, want a new empty file named 0010", first, existed)
+	}
+	again, existed := filesystem.create(0x10, "10")
+	if !existed || again != first {
+		t.Fatal("create() of another spelling did not return the existing file")
+	}
+	filesystem.create(0x2, "2")
+	filesystem.create(0x100, "100")
+	files := filesystem.createdFiles()
+	names := make([]string, 0, len(files))
+	for _, file := range files {
+		names = append(names, file.name)
+	}
+	if got := strings.Join(names, " "); got != "2 0010 100" {
+		t.Errorf("createdFiles() = %q, want offset order", got)
+	}
+	filesystem.remove(0x10)
+	recreated, existed := filesystem.create(0x10, "10")
+	if existed || recreated == first || recreated.generation == first.generation {
+		t.Error("a file created after remove must be new, with a new generation")
 	}
 }

@@ -58,8 +58,10 @@ Options, before MOUNTPOINT:
   -v, --version            print the version and exit
   -h, --help               print this help and exit
 
-Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device and ends at
-the device end. Any hex name works, with any zero padding: 0, 00, 1A.
+Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device. Any hex name
+works, with any zero padding: 0, 00, 1A. Read-only, each name exists and
+ends at the device end. With --rw the directory starts empty, and a client
+creates its files.
 
 Examples:
   sudo ezio-fuse --device /dev/sda1 --ro /mnt/ezio/sda1   # seed
