@@ -25,7 +25,7 @@ SEED=${SEED:-$RANDOM$RANDOM}
 SPARSE_EXPECT=${SPARSE_EXPECT:-kept}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
-cp --version | head -n 1
+tool_versions
 
 MIB=$((1024 * 1024))
 SIZE=$((64 * MIB))
@@ -50,6 +50,25 @@ R=$WORK_DIR/ro
 M=$WORK_DIR/rw
 W=$WORK_DIR/dst
 
+# --- Options that a small tool set (BusyBox) may not have --------------
+od_ok=0 split_ok=0
+has_option od "-t x1z" od -A x -t x1z -N 4 in && od_ok=1
+has_option split "-b" split -b 2 in p && split_ok=1
+# A copy method whose option is missing becomes a plain cp; compare-copy
+# then holds it to the strict rule.
+declare -A METHOD_OK=([cp-never]=1 [cp-sparse]=1 [cp-holesrc]=1 [dd-sparse]=1 [cp-reflink]=1 [xargs]=1)
+has_option cp "--sparse=never" cp --sparse=never in out || METHOD_OK[cp-never]=0
+has_option cp "--sparse=always" cp --sparse=always in out || METHOD_OK[cp-sparse]=0 METHOD_OK[cp-holesrc]=0
+has_option dd "conv=sparse" dd if=in of=out conv=sparse || METHOD_OK[dd-sparse]=0
+has_option cp "--reflink=auto" cp --reflink=auto in out || METHOD_OK[cp-reflink]=0
+has_option xargs "-P" sh -c 'echo in | xargs -P 2 -I{} cp {} out' || METHOD_OK[xargs]=0
+while read -r off len method; do
+	[[ ${METHOD_OK[$method]:-1} == 1 ]] || method="cp"
+	echo "$off $len $method"
+done < "$WORK_DIR/extents.txt" > "$WORK_DIR/extents.run"
+mv "$WORK_DIR/extents.run" "$WORK_DIR/extents.txt"
+cp "$WORK_DIR/extents.txt" "$LOG_DIR/"
+
 # --- 1. Reads on a read-only mount ---------------------------------------
 log "=== 1. reads"
 start_fuse ro "$DEV1" "$R" --ro
@@ -69,12 +88,16 @@ for off in 0 4096 12345 $((SIZE - 100000)); do
 	head -c 777777 "$T/exp" | cmp - "$T/out" || fail "head -c of $name"
 	tail -c 54321 "$R/$name" > "$T/out"
 	tail -c 54321 "$T/exp" | cmp - "$T/out" || fail "tail -c of $name"
-	cmp <(od -A x -t x1z -j 100 -N 4096 "$R/$name") <(od -A x -t x1z -j 100 -N 4096 "$T/exp") ||
-		fail "od of $name"
-	rm -rf "$T/parts"
-	mkdir "$T/parts"
-	split -b 1000000 "$R/$name" "$T/parts/p"
-	cat "$T/parts"/p* | cmp - "$T/exp" || fail "split and cat of $name"
+	if ((od_ok)); then
+		cmp <(od -A x -t x1z -j 100 -N 4096 "$R/$name") <(od -A x -t x1z -j 100 -N 4096 "$T/exp") ||
+			fail "od of $name"
+	fi
+	if ((split_ok)); then
+		rm -rf "$T/parts"
+		mkdir "$T/parts"
+		split -b 1000000 "$R/$name" "$T/parts/p"
+		cat "$T/parts"/p* | cmp - "$T/exp" || fail "split and cat of $name"
+	fi
 	[[ $(sha256sum < "$R/$name") == $(sha256sum < "$T/exp") ]] || fail "sha256sum of $name"
 	if dd if="$R/$name" of="$T/out" bs=4096 count=64 iflag=direct status=none 2> "$T/err"; then
 		head -c $((64 * 4096)) "$T/exp" | cmp - "$T/out" || fail "dd iflag=direct of $name"
@@ -130,10 +153,13 @@ while read -r off len _; do
 	[[ $got == "$len" ]] || fail "size of the copy $(hx "$off") is $got, want $len"
 done < "$WORK_DIR/extents.txt"
 log "ok: each copy has the length of its extent"
-while read -r off len _; do
-	cmp "$T/ext/$(hx "$off")" "$W/$(hx "$off")" || fail "read back of the copy $(hx "$off")"
+# A sparse copy skips zero blocks, which then read the old disk data;
+# compare-copy checks those after the unmount.
+while read -r off len method; do
+	[[ $method == *sparse* || $method == cp-holesrc ]] && continue
+	cmp "$T/ext/$(hx "$off")" "$W/$(hx "$off")" || fail "read back of the $method copy $(hx "$off")"
 done < "$WORK_DIR/extents.txt"
-log "ok: each copy reads back equal through the mount"
+log "ok: each copy that writes every byte reads back equal through the mount"
 stop_fuse ro TERM
 stop_fuse dst TERM
 check_dev "$DEV1" "$REF1" "copy: the source device is unchanged"
@@ -275,6 +301,9 @@ else
 	fio --version
 	FIO_OFF=$((32 * MIB))
 	for engine in psync mmap; do
+		# The 4 jobs share one file. Created here with its full size, so that
+		# no job lays it out while another one writes.
+		truncate -s $((8 * MIB)) "$M/$(hx "$FIO_OFF")"
 		fio --name="$engine" --filename="$M/$(hx "$FIO_OFF")" --ioengine="$engine" \
 			--rw=randwrite --bs=4k --size=2M --offset_increment=2M --numjobs=4 \
 			--verify=crc32c --verify_fatal=1 --do_verify=1 --fallocate=none \

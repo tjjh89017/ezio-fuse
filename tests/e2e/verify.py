@@ -135,7 +135,7 @@ def cmd_zeros(torrent, source, target, minimum):
                  'a client that skips zero blocks is not detected' % minimum)
 
 
-def cmd_sizes(torrent, mount, size):
+def cmd_sizes(torrent, mount):
     """Each file of the torrent on a read-write MOUNT: it exists and has the
     extent length. A read-write mount lists only created files."""
     _, ext, widths = extents(torrent)
