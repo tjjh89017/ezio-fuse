@@ -35,12 +35,54 @@ client sets the length of each file with truncate, as BitTorrent clients do.
 
 ## Requirements
 
-- Linux with FUSE (`/dev/fuse`). A non-root user also needs `fusermount3` or
-  `fusermount`.
-- Root, or read and write access to the block device.
-- `user_allow_other` in `/etc/fuse.conf` to use `--allow-other` as a non-root
-  user.
+- Linux with FUSE (`/dev/fuse`).
+- `fusermount3` (or `fusermount`) installed setuid root, to mount without
+  root. See [Permissions](#permissions).
 - Go 1.27 or newer to build.
+
+## Permissions
+
+Root is not needed. ezio-fuse needs only these permissions:
+
+| Task | Minimum permission |
+| --- | --- |
+| Seed (read-only) | Read access to the device. |
+| Restore (`--read-write`) | Read and write access to the device. |
+| Mount without root | `fusermount3` installed setuid root, read and write access to `/dev/fuse`, and write access to the mount point (for example a directory that the user owns). |
+| Mount without `fusermount3` | `CAP_SYS_ADMIN`: ezio-fuse then calls `mount(2)` itself. |
+| `--allow-other` without root | `user_allow_other` in `/etc/fuse.conf`. |
+| BitTorrent client | No access to the device. Without `--allow-other` it must run as the same user as ezio-fuse: FUSE denies every other user, root too. |
+
+ezio-fuse first tries `mount(2)`. Without `CAP_SYS_ADMIN` that fails, and it
+falls back to `fusermount3`. Opening the device with `O_EXCL`, reading its
+size with `BLKGETSIZE64` and `fsync` need no capability.
+
+Example without root, for one device and the user `USER`:
+
+```sh
+sudo setfacl -m u:USER:rw /dev/sdb1    # restore; use "r" to seed
+mkdir -p ~/ezio/sda1
+ezio-fuse --device /dev/sdb1 --read-write ~/ezio/sda1
+```
+
+The ACL is lost when the kernel or udev creates the device node again, for
+example after a reboot or a new partition table. To keep it, add a udev rule,
+for example in `/etc/udev/rules.d/99-ezio-fuse.rules`:
+
+```text
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sdb1", RUN+="/usr/bin/setfacl -m u:USER:rw /dev/%k"
+```
+
+Do not add the user to the group `disk` for this. That group gives read and
+write access to every disk, which is almost equal to root, so it is not the
+minimum.
+
+Unmount without root with `fusermount3 -u MOUNTPOINT`, or send SIGTERM to
+ezio-fuse.
+
+With `--allow-other`, every local user can read the device through the
+mount, and on a read-write mount also write it. Prefer to run the client and
+ezio-fuse as the same user, without `--allow-other`.
 
 ## Install and build
 
@@ -77,6 +119,10 @@ and the save path `/mnt/ezio`, mount on `/mnt/ezio/sda1`. The client then
 finds each file of the torrent in the mount, and its own files, such as
 `.parts` or resume data, stay outside the mount.
 
+These examples run ezio-fuse as root with `--allow-other`, so that a client
+that runs as another user can use the mount. See [Permissions](#permissions)
+to run without root.
+
 Seed from a source disk that nothing changes, read-only:
 
 ```sh
@@ -110,7 +156,7 @@ ezio-fuse --version
 | --- | --- |
 | `--device PATH` | Block device or regular file to serve. Required. |
 | `--read-write` | Allow writes. The default is read-only, also in the kernel (`ro`). |
-| `--allow-other` | Let users other than the mounting user use the mount, for example a client that does not run as root. |
+| `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
 | `--debug` | Log every FUSE request. |
 | `--version` | Print the version and exit. |
 
