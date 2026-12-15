@@ -58,9 +58,13 @@ without it, and fail instead when `CI` is set.
 - The byte ranges that clients use in different files do not overlap. The
   daemon relies on it and takes no lock on data. It cannot check it, because
   a name has no length.
-- truncate, chmod, chown, utimens and fallocate (mode 0, `KEEP_SIZE`) never
-  change disk data; rename, mkdir, rmdir, symlink, link and mknod give
-  `EPERM`.
+- The daemon writes no data for truncate, chmod, chown, utimens and
+  fallocate (mode 0, `KEEP_SIZE`); rename, mkdir, rmdir, symlink, link and
+  mknod give `EPERM`.
+- A range of a file that no client wrote has no defined content: the old
+  data or zeros. The kernel can write back the zero tail of a dirty mmap
+  page after the file grew. Bytes outside the files never change, because
+  writeback stops at the file size.
 - Read-only is enforced by the daemon, not by the `ro` mount option: a
   seeder may open `O_RDWR` and truncate to a size from 1 to the size limit
   (this inode only). Every other change gives `EROFS`, and the device fd is

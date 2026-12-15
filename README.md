@@ -329,11 +329,11 @@ refuses the changes instead, and the device is open read-only.
 | create of a malformed name | `EROFS`, with a warning in the log | `EINVAL`, with a warning in the log |
 | readdir | empty | the created files in offset order, with the name used at create |
 | unlink | `EROFS` | removes the file for every spelling; the disk data stays; an open handle keeps working |
-| read | data from the device up to the size | data from the device up to the size; a range that was never written shows the old disk data |
+| read | data from the device up to the size | data from the device up to the size; a range that no client wrote shows the old disk data or zeros |
 | write inside the device | `EROFS` | writes the device; a write past the size grows it |
 | write that crosses the device end | `EROFS` | `ENOSPC`; no byte of the request is written |
-| truncate to a size from 1 to the size limit | sets the size of this inode only, until the kernel forgets it | sets the size; never changes disk data |
-| truncate to 0, `O_TRUNC` | `EROFS` | sets the size to 0; never changes disk data |
+| truncate to a size from 1 to the size limit | sets the size of this inode only, until the kernel forgets it | sets the size; ezio-fuse writes no data for it |
+| truncate to 0, `O_TRUNC` | `EROFS` | sets the size to 0; ezio-fuse writes no data for it |
 | truncate past the device end | `EFBIG` | `EFBIG` |
 | fallocate mode 0 or `KEEP_SIZE` | `EROFS` | succeeds without a write; mode 0 can grow the size |
 | fallocate past the device end | `EROFS` | `ENOSPC` |
@@ -375,9 +375,13 @@ page cache to the daemon at once (write-through); the writeback cache is off.
   up to the file size. (libtorrent 2.0.12 writes with pwrite by default and
   uses mmap to read.) Only a client that extends a file
   past its extent can overwrite the next range this way.
-- Nothing is ever zeroed. A range that a client did not write keeps the old
-  disk data, also after truncate. A BitTorrent client writes every piece,
-  also an all-zero one, so a complete restore leaves no such range.
+- A range of a file that no client wrote has no defined content: the old
+  disk data or zeros. After a write through a shared mmap, the kernel can
+  write the zeros after the old end of the last cached page when the file
+  grows by truncate, write or fallocate. Bytes outside the files, from the
+  offset of the name to the file size, never change: the kernel writes back
+  only up to the file size. A BitTorrent client writes every piece, also an
+  all-zero one, so a complete restore leaves no such range.
 - Tools that skip zero blocks leave old disk data in place, without an
   error. Do not use `cp --sparse=always`, `rsync --sparse` or
   `dd conv=sparse` on a read-write mount. Use `cp --sparse=never`, because
