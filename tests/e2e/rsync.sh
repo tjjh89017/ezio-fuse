@@ -94,7 +94,7 @@ transferred() {
 
 # --- 1. --inplace --whole-file ----------------------------------------------
 log "=== 1. rsync -r --inplace --whole-file"
-start_fuse r1 "${DEVS[big]}" "$M" --read-write
+start_fuse r1 "${DEVS[big]}" "$M" --rw
 rsync -r --inplace --whole-file "$BIG/src/" "$M/"
 sizes big
 stop_fuse r1 TERM
@@ -103,7 +103,7 @@ expect_copy big "rsync -r --inplace --whole-file"
 # --- 2. -a, a second run, then --checksum ------------------------------------
 log "=== 2. rsync -a"
 reset big
-start_fuse r2 "${DEVS[big]}" "$M" --read-write
+start_fuse r2 "${DEVS[big]}" "$M" --rw
 rsync -a --inplace --whole-file "$BIG/src/" "$M/"
 sizes big
 rsync -a --inplace --whole-file --stats "$BIG/src/" "$M/" > "$LOG_DIR/rsync-a-2.txt"
@@ -120,7 +120,7 @@ expect_copy big "rsync -a, again, and with --checksum"
 
 # --- 3. Delta mode on a small device ---------------------------------------
 log "=== 3. rsync --inplace --no-whole-file (small device)"
-start_fuse r3 "${DEVS[small]}" "$M" --read-write
+start_fuse r3 "${DEVS[small]}" "$M" --rw
 t0=$(date +%s.%N)
 rsync -r --inplace --no-whole-file --stats "$SMALL/src/" "$M/" > "$LOG_DIR/rsync-delta.txt"
 t1=$(date +%s.%N)
@@ -133,7 +133,7 @@ expect_copy small "rsync --inplace --no-whole-file"
 # --- 4. Without --inplace: the temporary name is malformed ------------------
 log "=== 4. rsync without --inplace"
 reset big
-start_fuse r4 "${DEVS[big]}" "$M" --read-write
+start_fuse r4 "${DEVS[big]}" "$M" --rw
 rc=0
 rsync -r --whole-file "$BIG/src/" "$M/" > "$LOG_DIR/rsync-no-inplace.txt" 2>&1 || rc=$?
 head -n 5 "$LOG_DIR/rsync-no-inplace.txt"
@@ -144,7 +144,7 @@ check_dev "${DEVS[big]}" "$BIG/before.img" "rsync without --inplace leaves the d
 
 # --- 5. --inplace --sparse ---------------------------------------------------
 log "=== 5. rsync --inplace --sparse"
-start_fuse r5 "${DEVS[big]}" "$M" --read-write
+start_fuse r5 "${DEVS[big]}" "$M" --rw
 rc=0
 rsync -r --inplace --sparse --whole-file "$BIG/src/" "$M/" > "$LOG_DIR/rsync-sparse.txt" 2>&1 || rc=$?
 head -n 5 "$LOG_DIR/rsync-sparse.txt"
@@ -157,7 +157,7 @@ python3 "$FC" compare-copy "$BIG/extents-sparse.txt" "$BIG/zeros.txt" "$BIG/src.
 # --- 6. --delete -------------------------------------------------------------
 log "=== 6. rsync --delete"
 reset big
-start_fuse r6 "${DEVS[big]}" "$M" --read-write
+start_fuse r6 "${DEVS[big]}" "$M" --rw
 rsync -r --inplace --whole-file --delete -i "$BIG/src/" "$M/" > "$LOG_DIR/rsync-delete.txt"
 if grep -q '^\*deleting' "$LOG_DIR/rsync-delete.txt"; then
 	grep '^\*deleting' "$LOG_DIR/rsync-delete.txt" | head
@@ -169,7 +169,7 @@ expect_copy big "rsync --delete"
 
 # --- 7. The mount as the source ----------------------------------------------
 log "=== 7. the mount as the source"
-start_fuse r7 "${DEVS[big]}" "$M" --read-write
+start_fuse r7 "${DEVS[big]}" "$M" --rw
 mkdir -p "$WORK_DIR/out-r" "$WORK_DIR/out-list"
 rsync -r "$M/" "$WORK_DIR/out-r/"
 [[ -z $(ls -A "$WORK_DIR/out-r") ]] || die "a recursive copy from the mount copied files"
@@ -190,7 +190,7 @@ expect_copy big "the mount as the source changes nothing"
 # --- 8. rsync daemon on 127.0.0.1 -----------------------------------------
 log "=== 8. rsync daemon"
 reset big
-start_fuse r8 "${DEVS[big]}" "$M" --read-write
+start_fuse r8 "${DEVS[big]}" "$M" --rw
 cat > "$WORK_DIR/rsyncd.conf" << EOF
 use chroot = no
 uid = root

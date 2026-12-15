@@ -150,10 +150,16 @@ fuse_ready() {
 start_fuse() {
 	local name=$1 dev=$2 mnt=$3
 	shift 3
+	start_fuse_args "$name" "$mnt" --device "$dev" "$@" "$mnt"
+}
+
+# start_fuse_args NAME MOUNTPOINT ARG...: the same with the whole command line.
+start_fuse_args() {
+	local name=$1 mnt=$2
+	shift 2
 	mkdir -p "$mnt"
-	log "start ezio-fuse $name: --device $dev $* $mnt"
-	"${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" --device "$dev" "$@" "$mnt" < /dev/null \
-		> "$LOG_DIR/fuse-$name.log" 2>&1 &
+	log "start ezio-fuse $name: $*"
+	"${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" "$@" < /dev/null > "$LOG_DIR/fuse-$name.log" 2>&1 &
 	FUSE_PID[$name]=$!
 	FUSE_MNT[$name]=$mnt
 	PIDS+=("$!")

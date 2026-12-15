@@ -21,6 +21,8 @@ bt.py ping CLIENT ENDPOINT
 bt.py qb-info WEBUI_URL
     print the qBittorrent and libtorrent versions and the disk I/O type
 bt.py info-hash TORRENT
+bt.py truncate-files TORRENT MOUNT
+    truncate each file of the torrent on MOUNT to its length
 bt.py check-torrent TORRENT TRACKER_URL
     the torrent names TRACKER_URL as its only tracker
 bt.py netwatch OUT PID...
@@ -373,6 +375,17 @@ def info_hash(torrent):
     print(hashlib.sha1(data[i:j]).hexdigest())
 
 
+def truncate_files(torrent, mount):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from verify import bdecode
+    with open(torrent, 'rb') as f:
+        meta, _ = bdecode(f.read())
+    files = meta[b'info'][b'files']
+    for fe in files:
+        os.truncate(os.path.join(mount, fe[b'path'][-1].decode()), fe[b'length'])
+    print('truncated %d files to their torrent length' % len(files))
+
+
 def check_torrent(torrent, url):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from verify import bdecode
@@ -446,6 +459,8 @@ def main():
         ping(a[0], a[1])
     elif cmd == 'qb-info':
         qb_info(a[0])
+    elif cmd == 'truncate-files':
+        truncate_files(*a)
     elif cmd == 'check-torrent':
         check_torrent(*a)
     elif cmd == 'netwatch':

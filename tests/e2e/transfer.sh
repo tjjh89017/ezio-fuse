@@ -243,6 +243,7 @@ WebUI\CSRFProtection=false
 WebUI\HostHeaderValidation=false
 WebUI\UseUPnP=false
 Connection\UPnP=false
+Connection\ResolvePeerCountries=false
 General\UseRandomPort=false
 
 [Network]
@@ -384,7 +385,15 @@ log "=== 4. seeder: $SEEDER"
 if [[ $SEEDER == ezio ]]; then
 	start_client seeder ezio 1 "$SRC_DEV" seed
 else
-	start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART"
+	if [[ $SEEDER == aria2 ]]; then
+		# aria2 opens the files read-only only when their sizes sum to the
+		# torrent length; else it opens them for write, which fails on a
+		# read-only mount. truncate sets the sizes and changes no data.
+		start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --rw
+		python3 "$PY" truncate-files "$TORRENT" "$WORK_DIR/seed/$PART"
+	else
+		start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --ro
+	fi
 	start_client seeder "$SEEDER" 1 "$WORK_DIR/seed" seed
 fi
 wait_client seeder
@@ -395,7 +404,7 @@ t0=$SECONDS
 if [[ $LEECHER == ezio ]]; then
 	start_client leecher ezio 2 "$TGT_DEV" leech
 else
-	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --read-write
+	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --rw
 	start_client leecher "$LEECHER" 2 "$WORK_DIR/leech" leech
 fi
 wait_client leecher

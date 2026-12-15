@@ -51,7 +51,7 @@ W=$WORK_DIR/dst
 
 # --- 1. Reads on a read-only mount ---------------------------------------
 log "=== 1. reads"
-start_fuse ro "$DEV1" "$R"
+start_fuse ro "$DEV1" "$R" --ro
 direct_ok=0
 for off in 0 4096 12345 $((SIZE - 100000)); do
 	name=$(hx "$off")
@@ -91,7 +91,7 @@ fi
 
 # --- 2. Copy extents from the read-only mount to a read-write mount ------
 log "=== 2. copy extents"
-start_fuse dst "$DEV2" "$W" --read-write
+start_fuse dst "$DEV2" "$W" --rw
 while read -r off len method; do
 	[[ $method == head ]] || continue
 	head -c "$len" "$R/$(hx "$off")" > "$W/$(hx "$off")"
@@ -100,7 +100,7 @@ log "ok: head -c copies from the read-only mount"
 stop_fuse ro TERM
 # cp copies to the end of the source file, so a read-write mount of the
 # source bounds each name with truncate first. truncate changes no data.
-start_fuse src "$DEV1" "$R" --read-write
+start_fuse src "$DEV1" "$R" --rw
 xargs_names=()
 while read -r off len method; do
 	name=$(hx "$off")
@@ -132,7 +132,7 @@ python3 "$E2E_DIR/filecheck.py" compare-copy "$WORK_DIR/extents.txt" "$WORK_DIR/
 
 # --- 3. Writes on a read-write mount -------------------------------------
 log "=== 3. writes"
-start_fuse rw "$DEV1" "$M" --read-write
+start_fuse rw "$DEV1" "$M" --rw
 step=10
 # dd_case BASE BS SEEK LENGTH: dd conv=notrunc to name BASE at BS*SEEK.
 dd_case() {
@@ -206,7 +206,10 @@ log "stat of c00000: before [$before] after [$after]"
 check_dev "$DEV1" "$REF1" "touch, chmod, chown"
 expect_fail "Operation not permitted" "mv" mv "$M/c00000" "$M/d00000"
 expect_fail "Operation not permitted" "rm" rm -f "$M/c00000"
-expect_fail "Operation not permitted" "mkdir" mkdir "$M/e00000"
+# Every hex name exists, so the kernel answers mkdir of one with EEXIST
+# before it asks the file system; a name that does not exist reaches it.
+expect_fail "File exists" "mkdir of a hex name" mkdir "$M/e00000"
+expect_fail "Operation not permitted" "mkdir of a new name" mkdir "$M/newdir"
 [[ -z $(ls -A "$M") ]] || die "ls of the root is not empty"
 log "ok: ls -A of the root is empty"
 check_dev "$DEV1" "$REF1" "mv, rm, mkdir"
@@ -271,7 +274,7 @@ fi
 log "=== 7. remount"
 stop_fuse rw TERM
 check_dev "$DEV1" "$REF1" "unmount"
-start_fuse rw2 "$DEV1" "$M" --read-write
+start_fuse rw2 "$DEV1" "$M" --rw
 for off in $((0x700000)) $((0xa00000)) $((0x500000)); do
 	[[ $(stat -c %s "$M/$(hx "$off")") == $((SIZE - off)) ]] ||
 		die "size of $(hx "$off") is not the default after remount"

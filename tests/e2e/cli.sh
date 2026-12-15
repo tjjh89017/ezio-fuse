@@ -23,6 +23,10 @@ rc=0
 timeout 10 "$EZIO_FUSE_BIN" > "$LOG_DIR/noargs.out" 2>&1 || rc=$?
 ((rc == 2)) || die "no arguments: exit code $rc, want 2"
 log "ok: no arguments exit with 2"
+rc=0
+timeout 10 "$EZIO_FUSE_BIN" --ro --rw --device /dev/null "$WORK_DIR" > "$LOG_DIR/ro-rw.out" 2>&1 || rc=$?
+((rc == 2)) || die "--ro with --rw: exit code $rc, want 2"
+log "ok: --ro with --rw is a usage error with exit code 2"
 
 MNT=$WORK_DIR/mnt
 DATA_IMG=$WORK_DIR/data.img
@@ -39,11 +43,11 @@ mkdir -p "$WORK_DIR/fs"
 mount "$FS_DEV" "$WORK_DIR/fs"
 MOUNTS+=("$WORK_DIR/fs")
 mkdir -p "$MNT"
-"$EZIO_FUSE_BIN" --device "$FS_DEV" --read-write "$MNT" < /dev/null > "$LOG_DIR/fuse-excl.log" 2>&1 &
+"$EZIO_FUSE_BIN" --device "$FS_DEV" --rw "$MNT" < /dev/null > "$LOG_DIR/fuse-excl.log" 2>&1 &
 pid=$!
 PIDS+=("$pid")
 wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse on a mounted file system"
-((EXIT_RC != 0)) || die "ezio-fuse --read-write on a mounted file system exited with 0"
+((EXIT_RC != 0)) || die "ezio-fuse --rw on a mounted file system exited with 0"
 ! mountpoint -q "$MNT" || die "ezio-fuse mounted a device that holds a mounted file system"
 log "ok: exit code $EXIT_RC, no mount"
 umount "$WORK_DIR/fs"
@@ -70,9 +74,9 @@ log "ok: device unchanged"
 # --- 3. Read-write mode: writes reach the device; exclusive open.
 log "=== 3. read-write mode"
 cp "$DATA_IMG" "$WORK_DIR/before.img"
-start_fuse rw "$DEV" "$MNT" --read-write
+start_fuse rw "$DEV" "$MNT" --rw
 mkdir -p "$WORK_DIR/mnt2"
-"$EZIO_FUSE_BIN" --device "$DEV" --read-write "$WORK_DIR/mnt2" < /dev/null \
+"$EZIO_FUSE_BIN" --device "$DEV" --rw "$WORK_DIR/mnt2" < /dev/null \
 	> "$LOG_DIR/fuse-second.log" 2>&1 &
 pid=$!
 PIDS+=("$pid")
@@ -168,7 +172,7 @@ expect_fail "Permission denied" "read by root without --allow-other" head -c 1 "
 expect_fail "Permission denied" "read by $USER2 without --allow-other" \
 	as "$USER2" head -c 1 "$U/m/1000"
 stop_fuse u-ro TERM
-start_user_fail u-rw-denied "permission denied" --read-write "$U/m"
+start_user_fail u-rw-denied "permission denied" --rw "$U/m"
 ! mountpoint -q "$U/m" || die "a mount stays after the failed start"
 
 # 5b. ACL rw: read-write works, fsync works, SIGTERM and fusermount3 -u end it.
@@ -178,14 +182,14 @@ drop_caches
 dev_get "$DEV" 0 "$(blockdev --getsize64 "$DEV")" > "$WORK_DIR/before.img"
 gen 4242 12345 "$WORK_DIR/u.data"
 chmod 644 "$WORK_DIR/u.data"
-start_fuse u-rw "$DEV" "$U/m" --read-write
+start_fuse u-rw "$DEV" "$U/m" --rw
 caps "${FUSE_PID[u-rw]}"
 as "$USER1" dd if="$WORK_DIR/u.data" of="$U/m/200001" conv=notrunc,fsync status=none ||
 	die "write with fsync as $USER1"
 stop_fuse u-rw TERM
 ref_put "$WORK_DIR/before.img" $((0x200001)) "$WORK_DIR/u.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "ACL rw: write as $USER1 reaches the device"
-start_fuse u-rw2 "$DEV" "$U/m" --read-write
+start_fuse u-rw2 "$DEV" "$U/m" --rw
 as "$USER1" fusermount3 -u "$U/m"
 wait_exit "${FUSE_PID[u-rw2]}" "$WAIT_TIMEOUT" "ezio-fuse after fusermount3 -u"
 ((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after fusermount3 -u"
@@ -202,7 +206,7 @@ UNDO+=("cp '$WORK_DIR/fuse.conf.orig' /etc/fuse.conf")
 sed -i '/^[[:space:]]*user_allow_other/d' /etc/fuse.conf
 start_user_fail u-ao-denied "allow_other" --allow-other "$U/m"
 echo user_allow_other >> /etc/fuse.conf
-start_fuse u-ao "$DEV" "$U/m" --read-write --allow-other
+start_fuse u-ao "$DEV" "$U/m" --rw --allow-other
 gen 4343 777 "$WORK_DIR/u2.data"
 chmod 644 "$WORK_DIR/u2.data"
 as "$USER2" head -c 4096 "$U/m/1000" > /dev/null || die "read by $USER2 with --allow-other"
@@ -221,5 +225,67 @@ start_user_fail u-rootmnt "" "$WORK_DIR/rootmnt"
 log "ok: a mount point of root fails"
 FUSE_PREFIX=()
 EZIO_FUSE_BIN=$ROOT_BIN
+
+# --- 6. Signals and short options ---------------------------------------
+log "=== 6. signals and short options"
+rc=0
+timeout 10 "$EZIO_FUSE_BIN" -h > "$LOG_DIR/help-short.txt" 2>&1 || rc=$?
+((rc == 0)) || die "-h exits with $rc"
+rc=0
+timeout 10 "$EZIO_FUSE_BIN" -v > "$LOG_DIR/version.txt" 2>&1 || rc=$?
+((rc == 0)) || die "-v exits with $rc"
+log "ok: -h and -v exit with 0; version: $(head -n 1 "$LOG_DIR/version.txt")"
+
+start_fuse_args short "$MNT" -d "$DEV" -w -a "$MNT"
+grep -q 'allow_other' /proc/mounts && log "allow_other is in the mount options" || true
+head -c 4096 "$MNT/1000" > /dev/null
+stop_fuse short TERM
+log "ok: -d DEV -w -a"
+
+start_fuse hup "$DEV" "$MNT"
+stop_fuse hup HUP
+start_fuse int "$DEV" "$MNT"
+stop_fuse int INT
+
+# nohup: SIGHUP is ignored, SIGTERM still unmounts.
+FUSE_PREFIX=(nohup)
+start_fuse nohup "$DEV" "$MNT"
+FUSE_PREFIX=()
+kill -HUP "${FUSE_PID[nohup]}"
+sleep 2
+alive "${FUSE_PID[nohup]}" || die "SIGHUP ended a daemon under nohup"
+mountpoint -q "$MNT" || die "SIGHUP removed the mount of a daemon under nohup"
+log "ok: a daemon under nohup ignores SIGHUP"
+stop_fuse nohup TERM
+
+# stderr into a pipe whose reader is gone.
+mkfifo "$WORK_DIR/err.fifo"
+cat "$WORK_DIR/err.fifo" > "$LOG_DIR/fuse-pipe.log" &
+reader=$!
+PIDS+=("$reader")
+"$EZIO_FUSE_BIN" --device "$DEV" "$MNT" < /dev/null > "$WORK_DIR/err.fifo" 2>&1 &
+FUSE_PID[pipe]=$!
+FUSE_MNT[pipe]=$MNT
+PIDS+=("${FUSE_PID[pipe]}")
+wait_until "$WAIT_TIMEOUT" "ezio-fuse pipe mount" fuse_ready pipe
+kill "$reader"
+wait_exit "$reader" 10 "pipe reader"
+stop_fuse pipe TERM
+log "ok: SIGTERM with a broken stderr pipe unmounts with exit code 0"
+
+# Several SIGTERM at once after a large write.
+gen 777 $((32 * 1024 * 1024)) "$WORK_DIR/big.data"
+drop_caches
+dev_get "$DEV" 0 "$(blockdev --getsize64 "$DEV")" > "$WORK_DIR/before.img"
+start_fuse burst "$DEV" "$MNT" --rw
+dd if="$WORK_DIR/big.data" of="$MNT/100000" bs=1M conv=notrunc status=none
+for _ in 1 2 3 4 5; do
+	kill -TERM "${FUSE_PID[burst]}" 2> /dev/null || true
+done
+wait_exit "${FUSE_PID[burst]}" "$WAIT_TIMEOUT" "ezio-fuse after a burst of SIGTERM"
+((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after a burst of SIGTERM"
+! mountpoint -q "$MNT" || die "a mount stays after a burst of SIGTERM"
+ref_put "$WORK_DIR/before.img" $((0x100000)) "$WORK_DIR/big.data"
+check_dev "$DEV" "$WORK_DIR/before.img" "burst of SIGTERM after a 32 MiB write"
 
 log "all CLI checks passed"
