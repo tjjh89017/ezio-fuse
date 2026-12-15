@@ -50,13 +50,13 @@ Usage:
   ezio-fuse --help
 
 Options, before MOUNTPOINT:
-  -d, --device PATH   block device or regular file to serve (required)
-  -r, --ro            read-only (the default)
-  -w, --rw            allow writes
-  -a, --allow-other   let other users use the mount (default: off)
-      --debug         log every FUSE request (default: off)
-  -v, --version       print the version and exit
-  -h, --help          print this help and exit
+  -d, --device PATH        block device or regular file to serve (required)
+  -r, --ro, --read-only    read-only (the default)
+  -w, --rw, --read-write   allow writes
+  -a, --allow-other        let other users use the mount (default: off)
+      --debug              log every FUSE request (default: off)
+  -v, --version            print the version and exit
+  -h, --help               print this help and exit
 
 Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device and ends at
 the device end. Any hex name works, with any zero padding: 0, 00, 1A.
@@ -112,10 +112,10 @@ func newFlagSet(line *commandLine) *flag.FlagSet {
 	for _, name := range []string{"d", "device"} {
 		flags.StringVar(&line.device, name, "", "block device or regular file to serve")
 	}
-	for _, name := range []string{"r", "ro"} {
+	for _, name := range []string{"r", "ro", "read-only"} {
 		flags.BoolVar(&line.readOnly, name, false, "read-only (the default)")
 	}
-	for _, name := range []string{"w", "rw"} {
+	for _, name := range []string{"w", "rw", "read-write"} {
 		flags.BoolVar(&line.readWrite, name, false, "allow writes")
 	}
 	for _, name := range []string{"a", "allow-other"} {
@@ -134,11 +134,19 @@ func parseArgs(args []string) (commandLine, error) {
 	if err := flags.Parse(args); err != nil {
 		return line, err
 	}
-	// Only --rw allows writes. Any value of both options is a usage error,
-	// so that a mistyped mode never reaches the device.
-	given := map[string]bool{}
-	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
-	if (given["r"] || given["ro"]) && (given["w"] || given["rw"]) {
+	// Only a read-write name allows writes. A read-only and a read-write name
+	// together, with any value, are a usage error, so that a mistyped mode
+	// never reaches the device.
+	var readOnlyGiven, readWriteGiven bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "r", "ro", "read-only":
+			readOnlyGiven = true
+		case "w", "rw", "read-write":
+			readWriteGiven = true
+		}
+	})
+	if readOnlyGiven && readWriteGiven {
 		return line, errors.New("--ro and --rw cannot be used together")
 	}
 	if line.version {

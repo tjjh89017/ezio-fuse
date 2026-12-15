@@ -69,7 +69,31 @@ func TestParseArgs(t *testing.T) {
 		{name: "short ro and rw", args: []string{"-d", "/dev/sda1", "-r", "-w", "/mnt"}, wantErr: true},
 		{name: "short and long", args: []string{"-d", "/dev/sda1", "-w", "--ro", "/mnt"}, wantErr: true},
 		{name: "rw and ro false", args: []string{"--device", "/dev/sda1", "--rw", "--ro=false", "/mnt"}, wantErr: true},
-		{name: "removed read-write", args: []string{"--device", "/dev/sda1", "--read-write", "/mnt"}, wantErr: true},
+		{
+			name: "read-write alias",
+			args: []string{"--device", "/dev/sda1", "--read-write", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readWrite: true, mountpoint: "/mnt"},
+		},
+		{
+			name: "read-only alias",
+			args: []string{"--device", "/dev/sda1", "--read-only", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readOnly: true, mountpoint: "/mnt"},
+		},
+		{
+			name: "two read-write names",
+			args: []string{"--device", "/dev/sda1", "--rw", "--read-write", "-w", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readWrite: true, mountpoint: "/mnt"},
+		},
+		{
+			name: "two read-only names",
+			args: []string{"--device", "/dev/sda1", "-r", "--read-only", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readOnly: true, mountpoint: "/mnt"},
+		},
+		{name: "read-only and read-write", args: []string{"--device", "/dev/sda1", "--read-only", "--read-write", "/mnt"}, wantErr: true},
+		{name: "ro and read-write", args: []string{"--device", "/dev/sda1", "--ro", "--read-write", "/mnt"}, wantErr: true},
+		{name: "read-write and r", args: []string{"--device", "/dev/sda1", "--read-write", "-r", "/mnt"}, wantErr: true},
+		{name: "read-only and w", args: []string{"--device", "/dev/sda1", "--read-only", "-w", "/mnt"}, wantErr: true},
+		{name: "rw and read-only false", args: []string{"--device", "/dev/sda1", "--rw", "--read-only=false", "/mnt"}, wantErr: true},
 		{name: "unknown option", args: []string{"--device", "/dev/sda1", "--torrent", "x", "/mnt"}, wantErr: true},
 	}
 	for _, tt := range tests {

@@ -177,16 +177,16 @@ ezio-fuse --help
 | Option | Meaning |
 | --- | --- |
 | `-d`, `--device PATH` | Block device or regular file to serve. Required. |
-| `-r`, `--ro` | Read-only, also in the kernel (`ro`). This is the default. |
-| `-w`, `--rw` | Allow writes. Only this option allows writes; `--rw=false` is read-only. |
+| `-r`, `--ro`, `--read-only` | Read-only, also in the kernel (`ro`). This is the default. |
+| `-w`, `--rw`, `--read-write` | Allow writes. Only these names allow writes; `--rw=false` is read-only. |
 | `-a`, `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
 | `--debug` | Log every FUSE request. |
 | `-v`, `--version` | Print the version and exit. |
 | `-h`, `--help` | Print the help to stdout and exit with 0. |
 
 The options come before `MOUNTPOINT`. Short options cannot be combined:
-write `-w -a`, not `-wa`. `--ro` and `--rw` together are a usage error, with
-any value and in any order. The device size comes from
+write `-w -a`, not `-wa`. A read-only and a read-write name together are a
+usage error, with any value and in any order. The device size comes from
 `BLKGETSIZE64` for a block device and from `stat` for a regular file. Other
 file types and a size of zero are rejected.
 
