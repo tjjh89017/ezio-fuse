@@ -202,7 +202,12 @@ start_fuse_args() {
 	shift 2
 	mkdir -p "$mnt"
 	log "start ezio-fuse $name: $*"
-	"${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" "$@" < /dev/null > "$LOG_DIR/fuse-$name.log" 2>&1 &
+	# A background job of a script starts with SIGINT ignored, and ezio-fuse
+	# keeps an ignored signal ignored. The shim restores the default.
+	python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "${FUSE_PREFIX[@]}" "$EZIO_FUSE_BIN" "$@" \
+		< /dev/null > "$LOG_DIR/fuse-$name.log" 2>&1 &
 	FUSE_PID[$name]=$!
 	FUSE_MNT[$name]=$mnt
 	PIDS+=("$!")
