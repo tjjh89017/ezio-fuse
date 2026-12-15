@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
 	"github.com/tjjh89017/ezio-fuse/internal/blockdev"
@@ -580,5 +581,34 @@ func TestCreateTable(t *testing.T) {
 	recreated, existed := filesystem.create(0x10, "10")
 	if existed || recreated == first || recreated.generation == first.generation {
 		t.Error("a file created after remove must be new, with a new generation")
+	}
+}
+
+func TestWarnRefusedName(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		filesystem, _, _ := newTestFS(t, readOnly)
+		var log bytes.Buffer
+		filesystem.config.Logger = zerolog.New(&log)
+		r := &rootNode{filesystem: filesystem}
+		for _, name := range []string{"abc.part", "abc.part", "x .!qB", "abc.part"} {
+			var out fuse.EntryOut
+			if _, _, _, errno := r.Create(t.Context(), name, syscall.O_CREAT, 0o644, &out); errno == 0 {
+				t.Errorf("Create(%q) succeeded", name)
+			}
+		}
+		if got := strings.Count(log.String(), "create refused"); got != 2 {
+			t.Errorf("readOnly=%v: %d warnings, want one for each name:\n%s", readOnly, got, log.String())
+		}
+		if !strings.Contains(log.String(), `\"x .!qB\"`) {
+			t.Errorf("readOnly=%v: the warning does not quote the name:\n%s", readOnly, log.String())
+		}
+	}
+
+	filesystem, _, _ := newTestFS(t, false)
+	for i := range maxWarnedNames * 3 {
+		filesystem.warnRefusedName(fmt.Sprintf("name%d.part", i))
+	}
+	if got := len(filesystem.warned); got > maxWarnedNames {
+		t.Errorf("%d names kept, want at most %d", got, maxWarnedNames)
 	}
 }

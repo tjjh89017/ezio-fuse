@@ -184,6 +184,7 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		ReadOnly:   !line.readWrite,
 		AllowOther: line.allowOther,
 		Debug:      line.debug,
+		Logger:     logger,
 	})
 	server, err := fileSystem.Mount(line.mountpoint)
 	if err != nil {

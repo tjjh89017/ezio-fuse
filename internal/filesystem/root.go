@@ -57,12 +57,13 @@ func (r *rootNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 func (r *rootNode) Create(
 	ctx context.Context, name string, flags, _ uint32, out *fuse.EntryOut,
 ) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	if r.filesystem.readOnly {
-		return nil, nil, 0, syscall.EROFS
-	}
 	off, errno := r.filesystem.resolve(name)
 	if errno == syscall.ENOENT {
-		return nil, nil, 0, syscall.EINVAL
+		r.filesystem.warnRefusedName(name)
+		errno = syscall.EINVAL
+	}
+	if r.filesystem.readOnly {
+		return nil, nil, 0, syscall.EROFS
 	}
 	if errno != 0 {
 		return nil, nil, 0, errno

@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
 	"github.com/tjjh89017/ezio-fuse/internal/blockdev"
@@ -34,6 +36,9 @@ const (
 	firstFileInode = 2
 
 	blockSize = 4096
+
+	// maxWarnedNames bounds the memory for refused names.
+	maxWarnedNames = 1024
 )
 
 // Config selects the mount behavior.
@@ -41,6 +46,8 @@ type Config struct {
 	ReadOnly   bool
 	AllowOther bool
 	Debug      bool
+	// Logger gets the warnings. The zero value logs nothing.
+	Logger zerolog.Logger
 }
 
 // FS holds the device and, on a read-write mount, the files that a client
@@ -66,6 +73,9 @@ type FS struct {
 	// generation numbers the created files, so that a file created again
 	// after an unlink is a new kernel inode, without the old page cache.
 	generation uint64
+	// warned holds the refused names that were logged, so that a client
+	// that retries does not flood the log. It is cleared when full.
+	warned map[string]struct{}
 }
 
 // fileState is one file. Every node of the file holds the same state, so
@@ -90,6 +100,7 @@ func New(device *blockdev.Device, config Config) *FS {
 		gid:       uint32(os.Getgid()),
 		fixedTime: time.Now(),
 		files:     make(map[int64]*fileState),
+		warned:    make(map[string]struct{}),
 	}
 }
 
@@ -157,6 +168,24 @@ func (f *FS) resolve(name string) (int64, syscall.Errno) {
 // limit is the largest size of the file at off: it ends at the device end.
 func (f *FS) limit(off int64) int64 {
 	return f.device.Size() - off
+}
+
+// warnRefusedName logs a create of a malformed name, once for each name.
+// It tells the user why a client with partial file names fails.
+func (f *FS) warnRefusedName(name string) {
+	f.mu.Lock()
+	_, seen := f.warned[name]
+	if !seen {
+		if len(f.warned) >= maxWarnedNames {
+			clear(f.warned)
+		}
+		f.warned[name] = struct{}{}
+	}
+	f.mu.Unlock()
+	if !seen {
+		f.config.Logger.Warn().Str("name", strconv.Quote(name)).
+			Msg("create refused: the name is not a hex offset; turn off partial file names in the client")
+	}
 }
 
 // readOnlyFile returns the file at off on a read-only mount: it ends at the
