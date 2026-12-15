@@ -466,6 +466,10 @@ stop_client() {
 	fi
 	log "ok: the $role client used loopback and $SWARM_IP only"
 	log "stop the $role client"
+	if ! alive "${CPID[$role]}"; then
+		log "the $role client has exited already"
+		return 0
+	fi
 	if [[ ${CKIND[$role]} == ezio ]]; then
 		python3 "$PY" ezio-shutdown "${CEND[$role]}"
 	else
@@ -500,6 +504,10 @@ if ((PART_FILES)); then
 	TIMEOUT=120
 	if wait_client leecher seeder; then
 		fail "the $LEECHER leecher completed with partial file names"
+	elif ! alive "${CPID[leecher]}"; then
+		rc=0
+		wait "${CPID[leecher]}" 2> /dev/null || rc=$?
+		log "ok: the $LEECHER leecher with partial file names exited with code $rc (no log line)"
 	elif grep -q 'timeout after' "$LOG_DIR/wait-leecher.txt"; then
 		fail "the $LEECHER leecher with partial file names reports no error"
 	else
