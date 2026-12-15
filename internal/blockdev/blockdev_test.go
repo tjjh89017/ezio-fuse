@@ -5,9 +5,11 @@ package blockdev
 import (
 	"bytes"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -280,5 +282,53 @@ func TestBaseIO(t *testing.T) {
 	}
 	if _, err := d.ReadAt([]byte{1}, -1); !errors.Is(err, unix.EINVAL) {
 		t.Errorf("ReadAt(-1) error = %v, want EINVAL", err)
+	}
+}
+
+// pwriteCall is one result of a fake pwrite.
+type pwriteCall struct {
+	n   int
+	err error
+}
+
+func TestWriteAtLoop(t *testing.T) {
+	tests := []struct {
+		name        string
+		calls       []pwriteCall
+		wantWritten int
+		wantErr     error
+		wantOffsets []int64
+	}{
+		{name: "one call", calls: []pwriteCall{{n: 10}}, wantWritten: 10, wantOffsets: []int64{100}},
+		{name: "EINTR is retried", calls: []pwriteCall{{err: unix.EINTR}, {n: 10}}, wantWritten: 10, wantOffsets: []int64{100, 100}},
+		{name: "short writes continue", calls: []pwriteCall{{n: 3}, {n: 4}, {n: 3}}, wantWritten: 10, wantOffsets: []int64{100, 103, 107}},
+		{name: "no progress", calls: []pwriteCall{{n: 3}, {n: 0}}, wantWritten: 3, wantErr: io.ErrShortWrite, wantOffsets: []int64{100, 103}},
+		{name: "error after a part", calls: []pwriteCall{{n: 6}, {err: unix.EIO}}, wantWritten: 6, wantErr: unix.EIO, wantOffsets: []int64{100, 106}},
+		{name: "no space", calls: []pwriteCall{{err: unix.ENOSPC}}, wantWritten: 0, wantErr: unix.ENOSPC, wantOffsets: []int64{100}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, err := Open(writeFile(t, 4096), true, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = d.Close() }()
+			var offsets []int64
+			d.pwrite = func(_ int, p []byte, off int64) (int, error) {
+				call := tt.calls[len(offsets)]
+				offsets = append(offsets, off)
+				if call.n > len(p) {
+					t.Fatalf("fake pwrite returns %d for %d bytes", call.n, len(p))
+				}
+				return call.n, call.err
+			}
+			written, err := d.WriteAt(make([]byte, 10), 100)
+			if written != tt.wantWritten || !errors.Is(err, tt.wantErr) || (tt.wantErr == nil) != (err == nil) {
+				t.Errorf("WriteAt() = %d, %v, want %d, %v", written, err, tt.wantWritten, tt.wantErr)
+			}
+			if !slices.Equal(offsets, tt.wantOffsets) {
+				t.Errorf("pwrite offsets = %v, want %v", offsets, tt.wantOffsets)
+			}
+		})
 	}
 }

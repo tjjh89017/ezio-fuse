@@ -40,8 +40,9 @@ type Device struct {
 	sectorSize int64
 	block      bool
 	writable   bool
-	// fsync is unix.Fsync, and a test replaces it.
-	fsync func(fd int) error
+	// fsync is unix.Fsync and pwrite is unix.Pwrite; a test replaces them.
+	fsync  func(fd int) error
+	pwrite func(fd int, p []byte, off int64) (int, error)
 
 	syncMu sync.Mutex
 	// syncErr is the first failed sync. Linux reports a writeback error to
@@ -136,6 +137,7 @@ func newDevice(file *os.File, path string, block, writable bool, base int64) (*D
 		block:      block,
 		writable:   writable,
 		fsync:      unix.Fsync,
+		pwrite:     unix.Pwrite,
 	}, nil
 }
 
@@ -203,7 +205,7 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 	}
 	written := 0
 	for written < len(p) {
-		n, err := unix.Pwrite(d.fd, p[written:], at+int64(written))
+		n, err := d.pwrite(d.fd, p[written:], at+int64(written))
 		if errors.Is(err, unix.EINTR) {
 			continue
 		}
