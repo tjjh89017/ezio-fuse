@@ -23,11 +23,15 @@ runs:
         sudo apt-get install -y -q --no-install-recommends fuse3
         ls -l /dev/fuse
 
-    # Root runs the mount tests. sudo -E env "PATH=$PATH" because the
-    # secure_path of sudo drops the Go that setup-go put on PATH.
+    # Root runs the mount tests. sudo-rs of the runner ignores -E and its
+    # secure_path drops the Go of setup-go, so env passes what go needs.
+    # CI must reach the tests: they fail instead of skip when it is set.
     - name: Test
       shell: bash
-      run: sudo -E env "PATH=$PATH" make test
+      run: |
+        sudo env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
+          "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
+          "GOMODCACHE=$(go env GOMODCACHE)" make test
 
     # go under sudo leaves root-owned files in the build cache and the
     # workspace; give them back so that the cache save and cleanup work.

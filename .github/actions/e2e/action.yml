@@ -114,14 +114,13 @@ runs:
         set -euo pipefail
         bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
         chmod +x "$bin"
-        export EZIO_FUSE_BIN="$bin"
-        export LOG_DIR="$RUNNER_TEMP/e2e-logs"
-        export EZIO_SRC="$GITHUB_WORKSPACE/.e2e/ezio"
-        export EZIO_BIN="$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
-        export BLOCK_SIZE
+        # sudo-rs of the runner ignores -E, so env passes each value.
+        vars=("PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/e2e-logs"
+          "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
+          "BLOCK_SIZE=$BLOCK_SIZE")
         case "$SUITE" in
-          cli) sudo -E env "PATH=$PATH" bash tests/e2e/cli.sh ;;
-          transfer) sudo -E env "PATH=$PATH" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
+          cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
+          transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
           *) echo "unknown suite: $SUITE"; exit 1 ;;
         esac
 
