@@ -11,7 +11,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 exec > >(tee "$LOG_DIR/cli.out") 2>&1
 
 need_root
-need_cmd losetup mkfs.ext4 mountpoint python3 sha256sum
+need_cmd losetup mkfs.ext4 python3 sha256sum
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
 # --- 0. --help and no arguments.
 rc=0
@@ -48,7 +48,7 @@ pid=$!
 PIDS+=("$pid")
 wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse on a mounted file system"
 ((EXIT_RC != 0)) || fail "ezio-fuse --rw on a mounted file system exited with 0"
-! mountpoint -q "$MNT" || fail "ezio-fuse mounted a device that holds a mounted file system"
+! is_mounted "$MNT" || fail "ezio-fuse mounted a device that holds a mounted file system"
 log "ok: exit code $EXIT_RC, no mount"
 umount "$WORK_DIR/fs"
 
@@ -83,7 +83,7 @@ PIDS+=("$pid")
 MOUNTS+=("$WORK_DIR/mnt2")
 wait_exit "$pid" "$WAIT_TIMEOUT" "second read-write ezio-fuse"
 ((EXIT_RC != 0)) || fail "a second read-write ezio-fuse on the same device exited with 0"
-! mountpoint -q "$WORK_DIR/mnt2" || fail "a second read-write ezio-fuse mounted the same device"
+! is_mounted "$WORK_DIR/mnt2" || fail "a second read-write ezio-fuse mounted the same device"
 log "ok: second read-write instance refused with exit code $EXIT_RC"
 python3 "$E2E_DIR/fsops.py" rw "$MNT" "$DEV" "$WORK_DIR/writes.json"
 stop_fuse rw INT
@@ -96,7 +96,7 @@ exec 9< "$MNT/1000"
 kill -TERM "${FUSE_PID[busy]}"
 sleep 3
 alive "${FUSE_PID[busy]}" || fail "SIGTERM on a busy mount ended the daemon"
-mountpoint -q "$MNT" || fail "SIGTERM on a busy mount removed the mount"
+is_mounted "$MNT" || fail "SIGTERM on a busy mount removed the mount"
 head -c 4096 "$MNT/2000" > /dev/null || fail "the mount does not serve reads after the failed unmount"
 log "ok: daemon and mount stay after SIGTERM on a busy mount"
 exec 9<&-
@@ -115,7 +115,7 @@ for u in "$USER1" "$USER2"; do
 	UNDO+=("userdel $u 2> /dev/null")
 done
 id "$USER1"
-id -nG "$USER1" | grep -qw disk && die "$USER1 is in the group disk"
+grep -qw disk < <(id -nG "$USER1") && die "$USER1 is in the group disk"
 sudo -l -U "$USER1" 2>&1 | head -n 3 || true
 ls -l "$(command -v fusermount3)" "$DEV"
 # The user reaches its files only below a directory it may enter.
@@ -185,7 +185,7 @@ expect_fail "Permission denied" "read by $USER2 without --allow-other" \
 	as "$USER2" head -c 1 "$U/m/1000"
 stop_fuse u-ro TERM
 start_user_fail u-rw-denied "permission denied" --rw "$U/m"
-! mountpoint -q "$U/m" || fail "a mount stays after the failed start"
+! is_mounted "$U/m" || fail "a mount stays after the failed start"
 
 # 5b. ACL rw: read-write works, fsync works, SIGTERM and fusermount3 -u end it.
 setfacl -m "u:$USER1:rw" "$DEV"
@@ -234,7 +234,7 @@ mkdir -p "$U/rootmnt"
 chown root: "$U/rootmnt"
 chmod 755 "$U/rootmnt"
 start_user_fail u-rootmnt "" "$U/rootmnt"
-! mountpoint -q "$U/rootmnt" || fail "mounted on a mount point of root"
+! is_mounted "$U/rootmnt" || fail "mounted on a mount point of root"
 log "ok: a mount point of root fails"
 FUSE_PREFIX=()
 EZIO_FUSE_BIN=$ROOT_BIN
@@ -268,7 +268,7 @@ FUSE_PREFIX=()
 kill -HUP "${FUSE_PID[nohup]}"
 sleep 2
 alive "${FUSE_PID[nohup]}" || fail "SIGHUP ended a daemon under nohup"
-mountpoint -q "$MNT" || fail "SIGHUP removed the mount of a daemon under nohup"
+is_mounted "$MNT" || fail "SIGHUP removed the mount of a daemon under nohup"
 log "ok: a daemon under nohup ignores SIGHUP"
 stop_fuse nohup TERM
 
@@ -298,7 +298,7 @@ for _ in 1 2 3 4 5; do
 done
 wait_exit "${FUSE_PID[burst]}" "$WAIT_TIMEOUT" "ezio-fuse after a burst of SIGTERM"
 ((EXIT_RC == 0)) || fail "ezio-fuse exited with $EXIT_RC after a burst of SIGTERM"
-! mountpoint -q "$MNT" || fail "a mount stays after a burst of SIGTERM"
+! is_mounted "$MNT" || fail "a mount stays after a burst of SIGTERM"
 ref_put "$WORK_DIR/before.img" $((0x100000)) "$WORK_DIR/big.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "burst of SIGTERM after a 32 MiB write"
 

@@ -21,9 +21,9 @@ need_cmd losetup wget curl aria2c python3 setpriv
 SEED=${SEED:-$RANDOM$RANDOM}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
-wget --version | head -n 1
-curl --version | head -n 1
-aria2c --version | head -n 1
+wget --version | sed -n 1p
+curl --version | sed -n 1p
+aria2c --version | sed -n 1p
 
 MIB=$((1024 * 1024))
 SIZE=$((64 * MIB))

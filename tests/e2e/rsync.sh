@@ -24,7 +24,7 @@ SEED=${SEED:-$RANDOM$RANDOM}
 RSYNC_SPARSE_EXPECT=${RSYNC_SPARSE_EXPECT:-kept}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
-rsync --version | head -n 1
+rsync --version | sed -n 1p
 tool_versions
 
 MIB=$((1024 * 1024))

@@ -98,16 +98,16 @@ if [[ $SEEDER == ezio || $LEECHER == ezio ]]; then
 fi
 if [[ $SEEDER == transmission || $LEECHER == transmission ]]; then
 	need_cmd transmission-daemon
-	transmission-daemon -V 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+	transmission-daemon -V 2>&1 | sed -n 1p | tee -a "$LOG_DIR/versions.txt"
 fi
 if [[ $SEEDER == aria2 || $LEECHER == aria2 ]]; then
 	need_cmd aria2c
-	aria2c --version 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+	aria2c --version 2>&1 | sed -n 1p | tee -a "$LOG_DIR/versions.txt"
 	log "aria2 leecher --file-allocation=$ARIA2_ALLOC"
 fi
 if [[ $SEEDER == qbittorrent || $LEECHER == qbittorrent ]]; then
 	need_cmd qbittorrent-nox
-	qbittorrent-nox --version 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+	qbittorrent-nox --version 2>&1 | sed -n 1p | tee -a "$LOG_DIR/versions.txt"
 fi
 
 # --- 1. Source: ext4 with fragmented files, a checksum list -------------------
@@ -319,7 +319,7 @@ start_client() {
 		local webui=$((8180 + idx)) extra=()
 		write_qbittorrent_conf "$dir" "$webui" "$port" "$target" "$(partial_names "$seed")"
 		# qBittorrent 5 asks for this flag; version 4 reads the config key.
-		if qbittorrent-nox --help 2>&1 | grep -q -- --confirm-legal-notice; then
+		if grep -q -- --confirm-legal-notice < <(qbittorrent-nox --help 2>&1); then
 			extra=(--confirm-legal-notice)
 		fi
 		qbittorrent-nox --profile="$dir" "${extra[@]}" < /dev/null > "$log" 2>&1 &

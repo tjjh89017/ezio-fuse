@@ -122,6 +122,12 @@ ref_put() { python3 "$E2E_DIR/filecheck.py" put "$1" "$2" "$3"; }
 # dev_get DEV OFFSET LENGTH: bytes read from the device itself.
 dev_get() { python3 "$E2E_DIR/filecheck.py" get "$1" "$2" "$3"; }
 
+# is_mounted DIR: DIR is a mount point. It reads the mount table, because
+# root cannot stat a FUSE mount of another user without allow_other.
+is_mounted() {
+	awk -v d="${1%/}" '$5 == d {found = 1} END {exit !found}' /proc/self/mountinfo
+}
+
 # has_option TOOL OPTION CMD...: CMD probes OPTION of TOOL in a scratch
 # directory. A missing option is a skip, written to skips.txt; a check that
 # fails is never a skip.
@@ -143,7 +149,7 @@ has_option() {
 # tool_versions: the tools under test and the C library.
 tool_versions() {
 	local f
-	log "cp: $(cp --version 2>&1 | head -n 1)"
+	log "cp: $(cp --version 2>&1 | sed -n 1p)"
 	f=$(readlink -f "$(command -v cp)")
 	log "cp is $f"
 	log "libc: $( (ldd --version 2>&1 || true) | head -n 1)"
@@ -156,7 +162,7 @@ check_dev() {
 	drop_caches
 	if ! cmp "$1" "$2" > "$LOG_DIR/cmp.txt" 2>&1; then
 		cat "$LOG_DIR/cmp.txt"
-		cmp -l "$1" "$2" 2> /dev/null | head -n 5
+		cmp -l "$1" "$2" 2> /dev/null | head -n 5 || true
 		fail "after $3: the device differs from the reference"
 		# The next checks compare against the present device content.
 		dd if="$1" of="$2" bs=1M status=none
@@ -184,8 +190,8 @@ fuse_ready() {
 	local name=$1
 	alive "${FUSE_PID[$name]}" || die "ezio-fuse $name exited before it was mounted"
 	# The log can hold ANSI colors, as in "ESC[1mmounted"; drop them first.
-	sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/fuse-$name.log" | grep -qw mounted &&
-		mountpoint -q "${FUSE_MNT[$name]}"
+	grep -qw mounted < <(sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/fuse-$name.log") &&
+		is_mounted "${FUSE_MNT[$name]}"
 }
 
 # start_fuse NAME DEVICE MOUNTPOINT [FLAG...]: start ezio-fuse in the
@@ -224,7 +230,7 @@ stop_fuse() {
 	kill "-$sig" "${FUSE_PID[$name]}"
 	wait_exit "${FUSE_PID[$name]}" "$WAIT_TIMEOUT" "ezio-fuse $name"
 	((EXIT_RC == 0)) || die "ezio-fuse $name exited with $EXIT_RC after SIG$sig"
-	! mountpoint -q "${FUSE_MNT[$name]}" || die "ezio-fuse $name left its mount"
+	! is_mounted "${FUSE_MNT[$name]}" || die "ezio-fuse $name left its mount"
 	log "ezio-fuse $name exited with 0"
 }
 
@@ -257,7 +263,7 @@ cleanup() {
 		kill -KILL "$pid" 2> /dev/null
 	done
 	for ((i = ${#MOUNTS[@]} - 1; i >= 0; i--)); do
-		if mountpoint -q "${MOUNTS[$i]}"; then
+		if is_mounted "${MOUNTS[$i]}"; then
 			umount "${MOUNTS[$i]}" 2> /dev/null || umount -l "${MOUNTS[$i]}"
 		fi
 	done
