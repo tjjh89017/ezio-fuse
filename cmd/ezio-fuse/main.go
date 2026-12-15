@@ -29,6 +29,7 @@ const (
 
 type commandLine struct {
 	device     string
+	readOnly   bool
 	readWrite  bool
 	allowOther bool
 	debug      bool
@@ -44,13 +45,14 @@ const helpText = `ezio-fuse shows a block device as files named by a hex byte of
 that a standard BitTorrent client can seed or restore the disk directly.
 
 Usage:
-  ezio-fuse --device PATH [--read-write] [--allow-other] [--debug] MOUNTPOINT
+  ezio-fuse --device PATH [--ro | --rw] [--allow-other] [--debug] MOUNTPOINT
   ezio-fuse --version
   ezio-fuse --help
 
 Options, before MOUNTPOINT:
   -d, --device PATH   block device or regular file to serve (required)
-  -w, --read-write    allow writes (default: read-only)
+  -r, --ro            read-only (the default)
+  -w, --rw            allow writes
   -a, --allow-other   let other users use the mount (default: off)
       --debug         log every FUSE request (default: off)
   -v, --version       print the version and exit
@@ -60,9 +62,9 @@ Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device and ends at
 the device end. Any hex name works, with any zero padding: 0, 00, 1A.
 
 Examples:
-  sudo ezio-fuse --device /dev/sda1 /mnt/ezio/sda1              # seed
-  sudo ezio-fuse --device /dev/sdb1 --read-write /mnt/ezio/sda1  # restore
-  sudo umount /mnt/ezio/sda1             # unmount; or Ctrl-C, SIGTERM
+  sudo ezio-fuse --device /dev/sda1 --ro /mnt/ezio/sda1   # seed
+  sudo ezio-fuse --device /dev/sdb1 --rw /mnt/ezio/sda1   # restore
+  sudo umount /mnt/ezio/sda1                              # unmount
 
 Exit codes:
   0  mounted, unmounted and the device synced
@@ -110,7 +112,10 @@ func newFlagSet(line *commandLine) *flag.FlagSet {
 	for _, name := range []string{"d", "device"} {
 		flags.StringVar(&line.device, name, "", "block device or regular file to serve")
 	}
-	for _, name := range []string{"w", "read-write"} {
+	for _, name := range []string{"r", "ro"} {
+		flags.BoolVar(&line.readOnly, name, false, "read-only (the default)")
+	}
+	for _, name := range []string{"w", "rw"} {
 		flags.BoolVar(&line.readWrite, name, false, "allow writes")
 	}
 	for _, name := range []string{"a", "allow-other"} {
@@ -128,6 +133,13 @@ func parseArgs(args []string) (commandLine, error) {
 	flags := newFlagSet(&line)
 	if err := flags.Parse(args); err != nil {
 		return line, err
+	}
+	// Only --rw allows writes. Any value of both options is a usage error,
+	// so that a mistyped mode never reaches the device.
+	given := map[string]bool{}
+	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if (given["r"] || given["ro"]) && (given["w"] || given["rw"]) {
+		return line, errors.New("--ro and --rw cannot be used together")
 	}
 	if line.version {
 		return line, nil
@@ -172,7 +184,7 @@ func serve(line commandLine, logger zerolog.Logger) int {
 	logger.Info().
 		Str("device", line.device).
 		Int64("size", device.Size()).
-		Bool("read_write", line.readWrite).
+		Str("mode", accessMode(line.readWrite)).
 		Str("mountpoint", line.mountpoint).
 		Msg("mounted")
 
@@ -258,6 +270,13 @@ func (s *shutdown) sync(syncDevice func() error) error {
 			s.logger.Warn().Str("signal", received.String()).Msg("sync in progress, the signal is ignored")
 		}
 	}
+}
+
+func accessMode(readWrite bool) string {
+	if readWrite {
+		return "rw"
+	}
+	return "ro"
 }
 
 func version() string {

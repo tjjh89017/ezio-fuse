@@ -52,7 +52,7 @@ Run ezio-fuse with `sudo`. Root needs no `setfacl`, no change in
   `--allow-other`. Root needs no `user_allow_other` for it.
 
 [Quick start](#quick-start) has the commands. The cost: root can open every
-disk, and a wrong `--device` with `--read-write` overwrites that disk. Check
+disk, and a wrong `--device` with `--rw` overwrites that disk. Check
 the device with `lsblk` first. A device with a mounted filesystem is refused
 with `EBUSY`, but an unmounted one is not.
 
@@ -63,7 +63,7 @@ Root is not needed. ezio-fuse needs only these permissions:
 | Task | Minimum permission |
 | --- | --- |
 | Seed (read-only) | Read access to the device. |
-| Restore (`--read-write`) | Read and write access to the device. |
+| Restore (`--rw`) | Read and write access to the device. |
 | Mount without root | `fusermount3` installed setuid root, read and write access to `/dev/fuse`, and write access to the mount point (for example a directory that the user owns). |
 | Mount without `fusermount3` | `CAP_SYS_ADMIN`: ezio-fuse then calls `mount(2)` itself. |
 | `--allow-other` without root | `user_allow_other` in `/etc/fuse.conf`. |
@@ -78,7 +78,7 @@ Example without root, for one device and the user `USER`:
 ```sh
 sudo setfacl -m u:USER:rw /dev/sdb1    # restore; use "r" to seed
 mkdir -p ~/ezio/sda1
-ezio-fuse --device /dev/sdb1 --read-write ~/ezio/sda1
+ezio-fuse --device /dev/sdb1 --rw ~/ezio/sda1
 ```
 
 The ACL is lost when the kernel or udev creates the device node again, for
@@ -132,7 +132,7 @@ Seed from a source disk that nothing changes, read-only:
 ```sh
 sudo -v
 sudo mkdir -p /mnt/ezio/sda1
-sudo ezio-fuse --device /dev/sda1 --allow-other /mnt/ezio/sda1 &
+sudo ezio-fuse --device /dev/sda1 --ro --allow-other /mnt/ezio/sda1 &
 pid=$!
 # Wait for the log line with "mounted". The file 0 is the whole partition.
 sudo cmp -n 1048576 /mnt/ezio/sda1/100000 /dev/sda1 0 1048576 && echo same bytes
@@ -147,7 +147,7 @@ Restore to a target disk:
 ```sh
 sudo -v
 sudo mkdir -p /mnt/ezio/sda1
-sudo ezio-fuse --device /dev/sdb1 --read-write --allow-other /mnt/ezio/sda1 &
+sudo ezio-fuse --device /dev/sdb1 --rw --allow-other /mnt/ezio/sda1 &
 pid=$!
 # Add the torrent to the client with save path /mnt/ezio, and download.
 # When the download is complete, stop the client, then:
@@ -169,7 +169,7 @@ is complete only when these steps succeed:
 ## Command line
 
 ```text
-ezio-fuse --device PATH [--read-write] [--allow-other] [--debug] MOUNTPOINT
+ezio-fuse --device PATH [--ro | --rw] [--allow-other] [--debug] MOUNTPOINT
 ezio-fuse --version
 ezio-fuse --help
 ```
@@ -177,14 +177,16 @@ ezio-fuse --help
 | Option | Meaning |
 | --- | --- |
 | `-d`, `--device PATH` | Block device or regular file to serve. Required. |
-| `-w`, `--read-write` | Allow writes. The default is read-only, also in the kernel (`ro`). |
+| `-r`, `--ro` | Read-only, also in the kernel (`ro`). This is the default. |
+| `-w`, `--rw` | Allow writes. Only this option allows writes; `--rw=false` is read-only. |
 | `-a`, `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
 | `--debug` | Log every FUSE request. |
 | `-v`, `--version` | Print the version and exit. |
 | `-h`, `--help` | Print the help to stdout and exit with 0. |
 
 The options come before `MOUNTPOINT`. Short options cannot be combined:
-write `-w -a`, not `-wa`. The device size comes from
+write `-w -a`, not `-wa`. `--ro` and `--rw` together are a usage error, with
+any value and in any order. The device size comes from
 `BLKGETSIZE64` for a block device and from `stat` for a regular file. Other
 file types and a size of zero are rejected.
 
@@ -234,7 +236,7 @@ daemon at once (write-through); the writeback cache is off.
 
 ## Safety
 
-- The default is read-only. A block device opened with `--read-write` is
+- The default is read-only. A block device opened with `--rw` is
   opened with `O_EXCL`: it fails with `EBUSY` while a filesystem on it is
   mounted, and the device cannot be mounted while ezio-fuse uses it.
 - Do not change the device in another way while ezio-fuse serves it. Seed

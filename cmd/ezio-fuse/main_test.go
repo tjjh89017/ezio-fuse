@@ -26,7 +26,7 @@ func TestParseArgs(t *testing.T) {
 		},
 		{
 			name: "all options",
-			args: []string{"--device=/dev/sda1", "--read-write", "--allow-other", "--debug", "/mnt"},
+			args: []string{"--device=/dev/sda1", "--rw", "--allow-other", "--debug", "/mnt"},
 			want: commandLine{device: "/dev/sda1", readWrite: true, allowOther: true, debug: true, mountpoint: "/mnt"},
 		},
 		{
@@ -36,7 +36,7 @@ func TestParseArgs(t *testing.T) {
 		},
 		{
 			name: "short and long names mixed",
-			args: []string{"-d=/dev/sda1", "--read-write", "-a", "/mnt"},
+			args: []string{"-d=/dev/sda1", "--rw", "-a", "/mnt"},
 			want: commandLine{device: "/dev/sda1", readWrite: true, allowOther: true, mountpoint: "/mnt"},
 		},
 		{name: "version", args: []string{"--version"}, want: commandLine{version: true}},
@@ -48,7 +48,28 @@ func TestParseArgs(t *testing.T) {
 		{name: "no device", args: []string{"/mnt"}, wantErr: true},
 		{name: "no mountpoint", args: []string{"--device", "/dev/sda1"}, wantErr: true},
 		{name: "two mountpoints", args: []string{"--device", "/dev/sda1", "/a", "/b"}, wantErr: true},
-		{name: "option after mountpoint", args: []string{"--device", "/dev/sda1", "/mnt", "--read-write"}, wantErr: true},
+		{name: "option after mountpoint", args: []string{"--device", "/dev/sda1", "/mnt", "--rw"}, wantErr: true},
+		{
+			name: "explicit read-only",
+			args: []string{"--device", "/dev/sda1", "--ro", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readOnly: true, mountpoint: "/mnt"},
+		},
+		{
+			name: "short read-only",
+			args: []string{"-d", "/dev/sda1", "-r", "/mnt"},
+			want: commandLine{device: "/dev/sda1", readOnly: true, mountpoint: "/mnt"},
+		},
+		{
+			name: "rw false is read-only",
+			args: []string{"--device", "/dev/sda1", "--rw=false", "/mnt"},
+			want: commandLine{device: "/dev/sda1", mountpoint: "/mnt"},
+		},
+		{name: "ro and rw", args: []string{"--device", "/dev/sda1", "--ro", "--rw", "/mnt"}, wantErr: true},
+		{name: "rw and ro", args: []string{"--device", "/dev/sda1", "--rw", "--ro", "/mnt"}, wantErr: true},
+		{name: "short ro and rw", args: []string{"-d", "/dev/sda1", "-r", "-w", "/mnt"}, wantErr: true},
+		{name: "short and long", args: []string{"-d", "/dev/sda1", "-w", "--ro", "/mnt"}, wantErr: true},
+		{name: "rw and ro false", args: []string{"--device", "/dev/sda1", "--rw", "--ro=false", "/mnt"}, wantErr: true},
+		{name: "removed read-write", args: []string{"--device", "/dev/sda1", "--read-write", "/mnt"}, wantErr: true},
 		{name: "unknown option", args: []string{"--device", "/dev/sda1", "--torrent", "x", "/mnt"}, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -123,6 +144,41 @@ func TestHelpTextListsEveryFlag(t *testing.T) {
 	}
 	if lines := strings.Count(helpText, "\n"); lines > 40 {
 		t.Errorf("help text has %d lines, want at most 40", lines)
+	}
+}
+
+// TestHelpTextColumns checks that the descriptions of the options and the
+// comments of the examples each start in one column.
+func TestHelpTextColumns(t *testing.T) {
+	section := ""
+	columns := map[string]map[int][]string{}
+	for text := range strings.SplitSeq(helpText, "\n") {
+		if text != "" && !strings.HasPrefix(text, " ") {
+			section = text
+			continue
+		}
+		column := -1
+		switch section {
+		case "Options, before MOUNTPOINT:":
+			start := len(text) - len(strings.TrimLeft(text, " "))
+			if gap := strings.Index(text[start:], "  "); gap >= 0 {
+				rest := text[start+gap:]
+				column = start + gap + len(rest) - len(strings.TrimLeft(rest, " "))
+			}
+		case "Examples:":
+			column = strings.Index(text, "#")
+		}
+		if column >= 0 {
+			if columns[section] == nil {
+				columns[section] = map[int][]string{}
+			}
+			columns[section][column] = append(columns[section][column], text)
+		}
+	}
+	for _, section := range []string{"Options, before MOUNTPOINT:", "Examples:"} {
+		if len(columns[section]) != 1 {
+			t.Errorf("%s: lines start their text in %d columns: %v", section, len(columns[section]), columns[section])
+		}
 	}
 }
 
