@@ -23,6 +23,9 @@ import (
 	"github.com/tjjh89017/ezio-fuse/internal/filesystem"
 )
 
+// busyRetry is how long a busy unmount is retried before it is reported.
+const busyRetry = time.Second
+
 const (
 	exitOK    = 0
 	exitError = 1
@@ -287,7 +290,7 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		close(done)
 	}()
 	stop.waitUnmount(done, func() error {
-		return unmount(line.mountpoint, syscall.Unmount, server.Unmount)
+		return unmount(line.mountpoint, syscall.Unmount, server.Unmount, time.Sleep)
 	})
 
 	code := exitOK
@@ -311,8 +314,20 @@ func serve(line commandLine, logger zerolog.Logger) int {
 // fusermount3 can then fail for another reason, such as an AppArmor
 // denial, which hides that a program still uses the mount. Without
 // CAP_SYS_ADMIN umount gives EPERM, and fusermount3 unmounts.
-func unmount(mountpoint string, umount func(string, int) error, fallback func() error) error {
+//
+// EBUSY is retried for busyRetry in total: a script that stops the client
+// and sends SIGTERM at once can still hold the last file for a moment.
+func unmount(
+	mountpoint string, umount func(string, int) error, fallback func() error, sleep func(time.Duration),
+) error {
 	err := umount(mountpoint, 0)
+	delay := 5 * time.Millisecond
+	for waited := time.Duration(0); errors.Is(err, syscall.EBUSY) && waited < busyRetry; delay *= 2 {
+		step := min(delay, busyRetry-waited)
+		sleep(step)
+		waited += step
+		err = umount(mountpoint, 0)
+	}
 	switch {
 	case err == nil:
 		return nil

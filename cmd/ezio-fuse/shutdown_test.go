@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 )
@@ -16,30 +17,43 @@ import (
 func TestUnmount(t *testing.T) {
 	fallbackErr := errors.New("fusermount3: failed to unmount: Permission denied")
 	tests := []struct {
-		name         string
-		umountErr    error
+		name string
+		// umountErrs are the results of the umount calls; the last one
+		// repeats.
+		umountErrs   []error
 		wantErr      error
 		wantText     string
 		wantFallback bool
+		wantWait     time.Duration
 	}{
-		{name: "umount succeeds", umountErr: nil},
-		{name: "busy", umountErr: syscall.EBUSY, wantErr: syscall.EBUSY, wantText: "a program still uses the mount"},
-		{name: "not root", umountErr: syscall.EPERM, wantErr: fallbackErr, wantFallback: true},
-		{name: "already gone", umountErr: syscall.EINVAL, wantErr: fallbackErr, wantFallback: true},
+		{name: "umount succeeds", umountErrs: []error{nil}},
+		{name: "busy two times", umountErrs: []error{syscall.EBUSY, syscall.EBUSY, nil}, wantWait: 15 * time.Millisecond},
+		{
+			name: "always busy", umountErrs: []error{syscall.EBUSY}, wantErr: syscall.EBUSY,
+			wantText: "a program still uses the mount", wantWait: busyRetry,
+		},
+		{name: "not root", umountErrs: []error{syscall.EPERM}, wantErr: fallbackErr, wantFallback: true},
+		{name: "busy then gone", umountErrs: []error{syscall.EBUSY, syscall.EINVAL}, wantErr: fallbackErr, wantFallback: true, wantWait: 5 * time.Millisecond},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fellBack := false
+			calls := 0
 			umount := func(path string, flags int) error {
 				if path != "/mnt/ezio" || flags != 0 {
 					t.Errorf("umount(%q, %d), want /mnt/ezio and 0", path, flags)
 				}
-				return tt.umountErr
+				calls++
+				return tt.umountErrs[min(calls, len(tt.umountErrs))-1]
 			}
+			var waited time.Duration
 			err := unmount("/mnt/ezio", umount, func() error {
 				fellBack = true
 				return fallbackErr
-			})
+			}, func(d time.Duration) { waited += d })
+			if waited != tt.wantWait {
+				t.Errorf("waited %v, want %v", waited, tt.wantWait)
+			}
 			if !errors.Is(err, tt.wantErr) || (tt.wantErr == nil) != (err == nil) {
 				t.Errorf("unmount() = %v, want %v", err, tt.wantErr)
 			}
