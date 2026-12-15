@@ -41,14 +41,16 @@ while stress_next; do
 	start_fuse "f$STRESS_ROUND" "$DEV" "$M" "${args[@]}"
 	log "--offset $offset"
 	rc=0
-	STRESS_DEVICE=$DEV python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
+	rm -f "$LOG_DIR/history.txt"
+	STRESS_DEVICE=$DEV STRESS_HISTORY=$LOG_DIR/history.txt python3 "$E2E_DIR/stressfs.py" run "$M" "$WORK_DIR/expect.img" $((SIZE - offset)) "$offset" \
 		"$ROUND_SEED" "$ROUND_SECONDS" "$WORKERS" | tee "$WORK_DIR/round.txt" || rc=$?
 	read -r _ ops _ bytes _ < <(grep '^ops ' "$WORK_DIR/round.txt" || echo "ops 0 bytes 0")
 	stress_count "$ops" "$bytes"
 	((rc == 0)) || stress_fail "stressfs.py exits with $rc"
 	stop_fuse "f$STRESS_ROUND" TERM
-	if ! cmp "$WORK_DIR/expect.img" "$DEV" > "$WORK_DIR/cmp.txt" 2>&1; then
-		head -n 5 "$WORK_DIR/cmp.txt"
+	if ! cmp -s "$WORK_DIR/expect.img" "$DEV"; then
+		python3 "$E2E_DIR/stressfs.py" diff "$WORK_DIR/expect.img" "$DEV" $((SIZE - offset)) "$offset" \
+			"$ROUND_SEED" "$WORKERS"
 		stress_fail "the device differs from the model after the unmount"
 	fi
 	log "ok: the whole device equals the model"
