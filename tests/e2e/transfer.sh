@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# shellcheck source-path=SCRIPTDIR
+# Restore test: an ext4 source on a loop device is captured as Clonezilla
+# does (partclone torrent.info, then the EZIO torrent maker) and sent from a
+# seeder to a leecher on 127.0.0.1 through a local opentracker.
+#
+# Usage: transfer.sh SEEDER LEECHER
+#   SEEDER, LEECHER: libtorrent, transmission, qbittorrent or ezio.
+#   A client other than ezio reads or writes the device through ezio-fuse,
+#   read-only on the seeder and read-write on the leecher. EZIO uses the
+#   device directly.
+# Environment (see also lib.sh):
+#   EZIO_SRC     checkout of tjjh89017/ezio (partclone_create_torrent.py,
+#                ezio.proto); required
+#   EZIO_BIN     ezio binary; required when a side is ezio
+#   BLOCK_SIZE   ext4 block size of the source (default 4096); with 1024 the
+#                source must have extents and gaps that do not fill a 4 KiB page
+#   IMAGE_MIB    size of the source and target devices (default 1024)
+#   TIMEOUT      seconds for the seeder check and for the download (default 900)
+set -euo pipefail
+
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+SEEDER=${1:?usage: transfer.sh SEEDER LEECHER}
+LEECHER=${2:?usage: transfer.sh SEEDER LEECHER}
+BLOCK_SIZE=${BLOCK_SIZE:-4096}
+IMAGE_MIB=${IMAGE_MIB:-1024}
+TIMEOUT=${TIMEOUT:-900}
+EZIO_SRC=${EZIO_SRC:-}
+EZIO_BIN=${EZIO_BIN:-}
+# The partition name is the torrent name; the files are <name>/<hex offset>.
+PART=sda1
+TRACKER_PORT=6979
+TRACKER_URL="http://127.0.0.1:$TRACKER_PORT/announce"
+TORRENT=$WORK_DIR/$PART.torrent
+CHECKSUMS=$WORK_DIR/checksums.txt
+PY=$E2E_DIR/bt.py
+
+exec > >(tee "$LOG_DIR/transfer.out") 2>&1
+log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZE"
+
+for c in "$SEEDER" "$LEECHER"; do
+	case $c in
+	libtorrent | transmission | qbittorrent | ezio) ;;
+	*) die "unknown client: $c" ;;
+	esac
+done
+[[ $BLOCK_SIZE == 1024 || $BLOCK_SIZE == 4096 ]] || die "BLOCK_SIZE must be 1024 or 4096"
+
+need_root
+need_cmd losetup mkfs.ext4 e2fsck partclone.ext4 opentracker python3 sha256sum mountpoint
+[[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
+[[ -f $EZIO_SRC/utils/partclone_create_torrent.py ]] ||
+	die "EZIO_SRC must point to a checkout of tjjh89017/ezio"
+python3 -c 'import libtorrent' || die "python3 libtorrent bindings are missing"
+
+# --- Versions of the tools under test ---------------------------------------
+{
+	partclone.ext4 -v 2>&1 | head -n 2 || true
+	python3 -c 'import libtorrent as lt; print("python3-libtorrent", lt.__version__)'
+} | tee "$LOG_DIR/versions.txt"
+
+if [[ $SEEDER == ezio || $LEECHER == ezio ]]; then
+	[[ -x $EZIO_BIN ]] || die "EZIO_BIN must point to the ezio binary"
+	python3 -c 'import grpc, grpc_tools' || die "python3 grpc and grpc_tools are missing"
+	mkdir -p "$WORK_DIR/py"
+	python3 -m grpc_tools.protoc -I "$EZIO_SRC" --python_out="$WORK_DIR/py" \
+		--grpc_python_out="$WORK_DIR/py" "$EZIO_SRC/ezio.proto"
+	export PYTHONPATH=$WORK_DIR/py
+	echo "ezio commit $(git -C "$EZIO_SRC" rev-parse HEAD 2> /dev/null || echo unknown)" |
+		tee -a "$LOG_DIR/versions.txt"
+fi
+if [[ $SEEDER == transmission || $LEECHER == transmission ]]; then
+	need_cmd transmission-daemon
+	transmission-daemon -V 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+fi
+if [[ $SEEDER == qbittorrent || $LEECHER == qbittorrent ]]; then
+	need_cmd qbittorrent-nox
+	qbittorrent-nox --version 2>&1 | head -n 1 | tee -a "$LOG_DIR/versions.txt"
+fi
+
+# --- 1. Source: ext4 with fragmented files, a checksum list -------------------
+log "=== 1. source file system"
+truncate -s "${IMAGE_MIB}M" "$WORK_DIR/src.img"
+SRC_DEV=$(new_loop "$WORK_DIR/src.img")
+mkfs.ext4 -F -q -b "$BLOCK_SIZE" -L e2e-src -E lazy_itable_init=0,lazy_journal_init=0 "$SRC_DEV"
+mkdir -p "$WORK_DIR/srcmnt"
+mount "$SRC_DEV" "$WORK_DIR/srcmnt"
+MOUNTS+=("$WORK_DIR/srcmnt")
+python3 "$E2E_DIR/fill.py" "$WORK_DIR/srcmnt" 300 150 3000 | tee "$LOG_DIR/fill.txt"
+(cd "$WORK_DIR/srcmnt" && find . -path ./lost+found -prune -o -type f -print0 |
+	sort -z | xargs -0 sha256sum) > "$CHECKSUMS"
+log "source: $(wc -l < "$CHECKSUMS") files, $(df -h --output=used "$WORK_DIR/srcmnt" | tail -n 1) used"
+umount "$WORK_DIR/srcmnt"
+e2fsck -fn "$SRC_DEV" > "$LOG_DIR/e2fsck-source.txt" 2>&1 ||
+	die "the source file system is not clean"
+
+# --- 2. Torrent as Clonezilla makes it -----------------------------------------
+log "=== 2. torrent"
+mkdir -p "$WORK_DIR/pc"
+# The partclone command of Clonezilla ocs-gen-bt-metainfo, plus a log file.
+partclone.ext4 -c -d -t -z 16777216 -L "$LOG_DIR/partclone.log" \
+	-s "$SRC_DEV" -o "$WORK_DIR/pc" > "$LOG_DIR/partclone.out" 2>&1 ||
+	die "partclone failed"
+[[ -s $WORK_DIR/pc/torrent.info ]] || die "partclone wrote no torrent.info"
+cp "$WORK_DIR/pc/torrent.info" "$LOG_DIR/torrent.info"
+widths=$(awk '/^offset: / {print length($2)}' "$WORK_DIR/pc/torrent.info" | sort -u | paste -sd,)
+log "partclone offset name width: $widths hex digits"
+[[ $widths =~ ^[0-9]+$ ]] || die "the offset names of torrent.info differ in width: $widths"
+python3 "$EZIO_SRC/utils/partclone_create_torrent.py" -p "$PART" -c ezio-fuse-e2e \
+	-t "$TRACKER_URL" -i "$WORK_DIR/pc/torrent.info" -o "$TORRENT"
+cp "$TORRENT" "$LOG_DIR/"
+subpage=()
+[[ $BLOCK_SIZE == 1024 ]] && subpage=(--require-subpage)
+python3 "$E2E_DIR/verify.py" extents "$TORRENT" "${subpage[@]}" | tee "$LOG_DIR/extents.txt"
+
+INFO_HASH=$(python3 "$PY" info-hash "$TORRENT")
+echo "$INFO_HASH" > "$WORK_DIR/whitelist.txt"
+# Whitelist mode: opentracker accepts only the test info-hash.
+opentracker -i 127.0.0.1 -p "$TRACKER_PORT" -w "$WORK_DIR/whitelist.txt" \
+	> "$LOG_DIR/tracker.log" 2>&1 &
+TRACKER_PID=$!
+PIDS+=("$TRACKER_PID")
+tracker_up() {
+	alive "$TRACKER_PID" || die "opentracker exited"
+	(exec 3<> "/dev/tcp/127.0.0.1/$TRACKER_PORT") 2> /dev/null
+}
+wait_until 20 "opentracker listens" tracker_up
+log "opentracker on 127.0.0.1:$TRACKER_PORT, info-hash $INFO_HASH"
+
+# --- 3. Target: random bytes, so that a missing write shows -------------------
+log "=== 3. target device"
+random_file "$WORK_DIR/tgt.img" "$IMAGE_MIB"
+cp "$WORK_DIR/tgt.img" "$WORK_DIR/tgt.before"
+TGT_DEV=$(new_loop "$WORK_DIR/tgt.img")
+SRC_SHA=$(dev_sha "$SRC_DEV")
+log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
+
+# --- Clients -----------------------------------------------------------------
+declare -A CPID=() CKIND=() CEND=()
+
+# mmap_watch ROLE PID DIR: record the first mapping of a file under DIR.
+mmap_watch() {
+	local role=$1 pid=$2 dir=$3
+	while alive "$pid"; do
+		if grep -F " $dir/" "/proc/$pid/maps" > "$LOG_DIR/mmap-$role.txt" 2> /dev/null; then
+			return 0
+		fi
+		sleep 0.5
+	done
+	rm -f "$LOG_DIR/mmap-$role.txt"
+}
+
+write_transmission_conf() {
+	local dir=$1 rpc=$2 port=$3 sp=$4
+	mkdir -p "$dir"
+	cat > "$dir/settings.json" << EOF
+{
+  "download-dir": "$sp",
+  "incomplete-dir-enabled": false,
+  "rename-partial-files": false,
+  "preallocation": 0,
+  "dht-enabled": false,
+  "lpd-enabled": false,
+  "pex-enabled": false,
+  "port-forwarding-enabled": false,
+  "peer-port": $port,
+  "peer-port-random-on-start": false,
+  "bind-address-ipv4": "127.0.0.1",
+  "rpc-enabled": true,
+  "rpc-port": $rpc,
+  "rpc-bind-address": "127.0.0.1",
+  "rpc-authentication-required": false,
+  "rpc-whitelist-enabled": false,
+  "rpc-host-whitelist-enabled": false,
+  "start-added-torrents": true,
+  "ratio-limit-enabled": false,
+  "idle-seeding-limit-enabled": false,
+  "download-queue-enabled": false,
+  "seed-queue-enabled": false,
+  "watch-dir-enabled": false,
+  "message-level": 4
+}
+EOF
+}
+
+write_qbittorrent_conf() {
+	local dir=$1 webui=$2 port=$3 sp=$4
+	mkdir -p "$dir/qBittorrent/config"
+	cat > "$dir/qBittorrent/config/qBittorrent.conf" << EOF
+[LegalNotice]
+Accepted=true
+
+[BitTorrent]
+Session\Port=$port
+Session\UseRandomPort=false
+Session\DefaultSavePath=$sp
+Session\TempPathEnabled=false
+Session\AddExtensionToIncompleteFiles=false
+Session\Preallocation=false
+Session\DHTEnabled=false
+Session\LSDEnabled=false
+Session\PeXEnabled=false
+Session\MultiConnectionsPerIp=true
+Session\QueueingSystemEnabled=false
+Session\GlobalMaxRatio=-1
+Session\TorrentContentLayout=Original
+
+[Preferences]
+WebUI\Address=127.0.0.1
+WebUI\Port=$webui
+WebUI\LocalHostAuth=false
+WebUI\CSRFProtection=false
+WebUI\HostHeaderValidation=false
+WebUI\UseUPnP=false
+Connection\UPnP=false
+EOF
+}
+
+# start_client ROLE KIND INDEX TARGET: TARGET is the save path, or the
+# device for ezio. INDEX picks the ports.
+start_client() {
+	local role=$1 kind=$2 idx=$3 target=$4 seed=$5
+	local port=$((6890 + idx)) dir=$WORK_DIR/$role-$kind log=$LOG_DIR/client-$role.log pid
+	mkdir -p "$dir"
+	log "start $kind as $role (target $target)"
+	case $kind in
+	libtorrent)
+		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" \
+			< /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]=lt
+		CEND[$role]=$dir/status.json
+		;;
+	transmission)
+		local rpc=$((9190 + idx))
+		write_transmission_conf "$dir" "$rpc" "$port" "$target"
+		transmission-daemon -f -g "$dir" < /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]="tr"
+		CEND[$role]=http://127.0.0.1:$rpc/transmission/rpc
+		;;
+	qbittorrent)
+		local webui=$((8180 + idx)) extra=()
+		write_qbittorrent_conf "$dir" "$webui" "$port" "$target"
+		# qBittorrent 5 asks for this flag; version 4 reads the config key.
+		if qbittorrent-nox --help 2>&1 | grep -q -- --confirm-legal-notice; then
+			extra=(--confirm-legal-notice)
+		fi
+		qbittorrent-nox --profile="$dir" "${extra[@]}" < /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]=qb
+		CEND[$role]=http://127.0.0.1:$webui
+		;;
+	ezio)
+		local addr=127.0.0.1:$((50050 + idx))
+		"$EZIO_BIN" --listen "$addr" --port "$port" --allow-multiple-connections-per-ip \
+			< /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]=ezio
+		CEND[$role]=$addr
+		;;
+	esac
+	CPID[$role]=$pid
+	PIDS+=("$pid")
+	if [[ $kind != ezio ]]; then
+		mmap_watch "$role" "$pid" "$target" &
+		PIDS+=("$!")
+	fi
+	if [[ $kind != libtorrent ]]; then
+		client_up() {
+			alive "${CPID[$1]}" || die "$1 client exited at start"
+			python3 "$PY" ping "${CKIND[$1]}" "${CEND[$1]}" > /dev/null 2>&1
+		}
+		wait_until "$WAIT_TIMEOUT" "$role $kind RPC" client_up "$role"
+	fi
+	case $kind in
+	transmission)
+		local v=()
+		# Transmission checks the local data only on request.
+		[[ $seed == seed ]] && v=(verify)
+		python3 "$PY" tr-add "${CEND[$role]}" "$TORRENT" "$target" "${v[@]}"
+		;;
+	qbittorrent)
+		python3 "$PY" qb-info "${CEND[$role]}" | tee -a "$LOG_DIR/versions.txt"
+		python3 "$PY" qb-add "${CEND[$role]}" "$TORRENT" "$target"
+		;;
+	ezio)
+		local s=()
+		[[ $seed == seed ]] && s=(seed)
+		python3 "$PY" ezio-add "${CEND[$role]}" "$TORRENT" "$target" "${s[@]}"
+		;;
+	esac
+}
+
+wait_client() {
+	local role=$1
+	python3 -u "$PY" wait "${CKIND[$role]}" "${CEND[$role]}" "$TIMEOUT" "$role" |
+		tee "$LOG_DIR/wait-$role.txt"
+}
+
+stop_client() {
+	local role=$1
+	log "stop the $role client"
+	if [[ ${CKIND[$role]} == ezio ]]; then
+		python3 "$PY" ezio-shutdown "${CEND[$role]}"
+	else
+		kill -TERM "${CPID[$role]}"
+	fi
+	wait_exit "${CPID[$role]}" 120 "$role client"
+	log "$role client exited with $EXIT_RC"
+}
+
+# --- 4. Seeder ---------------------------------------------------------------
+log "=== 4. seeder: $SEEDER"
+if [[ $SEEDER == ezio ]]; then
+	start_client seeder ezio 1 "$SRC_DEV" seed
+else
+	start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART"
+	start_client seeder "$SEEDER" 1 "$WORK_DIR/seed" seed
+fi
+wait_client seeder
+
+# --- 5. Leecher --------------------------------------------------------------
+log "=== 5. leecher: $LEECHER"
+t0=$SECONDS
+if [[ $LEECHER == ezio ]]; then
+	start_client leecher ezio 2 "$TGT_DEV" leech
+else
+	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --read-write
+	start_client leecher "$LEECHER" 2 "$WORK_DIR/leech" leech
+fi
+wait_client leecher
+log "download took $((SECONDS - t0)) s"
+
+# --- 6. Stop: clients first, then ezio-fuse by SIGTERM -------------------------
+log "=== 6. stop"
+stop_client leecher
+stop_client seeder
+[[ $LEECHER == ezio ]] || stop_fuse leecher TERM
+[[ $SEEDER == ezio ]] || stop_fuse seeder TERM
+for role in seeder leecher; do
+	kind=$SEEDER
+	[[ $role == leecher ]] && kind=$LEECHER
+	[[ $kind == ezio ]] && continue
+	if [[ -s $LOG_DIR/mmap-$role.txt ]]; then
+		log "storage of the $role ($kind): mmap of files on the mount seen"
+		head -n 3 "$LOG_DIR/mmap-$role.txt"
+	else
+		log "storage of the $role ($kind): no mmap of files on the mount seen (pread/pwrite)"
+	fi
+done
+
+# --- 7. Verify ---------------------------------------------------------------
+log "=== 7. verify"
+python3 "$E2E_DIR/verify.py" compare "$TORRENT" "$SRC_DEV" "$TGT_DEV" "$WORK_DIR/tgt.before" |
+	tee "$LOG_DIR/compare.txt"
+[[ $(dev_sha "$SRC_DEV") == "$SRC_SHA" ]] || die "the seeder device changed"
+log "ok: the seeder device did not change"
+e2fsck -fn "$TGT_DEV" > "$LOG_DIR/e2fsck-target.txt" 2>&1 || {
+	cat "$LOG_DIR/e2fsck-target.txt"
+	die "e2fsck found errors on the target"
+}
+log "ok: e2fsck -fn of the target is clean"
+mkdir -p "$WORK_DIR/tgtmnt"
+mount -o ro "$TGT_DEV" "$WORK_DIR/tgtmnt"
+MOUNTS+=("$WORK_DIR/tgtmnt")
+(cd "$WORK_DIR/tgtmnt" && sha256sum --quiet --strict -c "$CHECKSUMS") ||
+	die "checksums of the restored files differ"
+log "ok: all $(wc -l < "$CHECKSUMS") files match their checksums"
+umount "$WORK_DIR/tgtmnt"
+
+log "transfer $SEEDER -> $LEECHER (block size $BLOCK_SIZE) passed"

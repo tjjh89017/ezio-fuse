@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Drive the BitTorrent clients of the end-to-end tests.
+
+bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE
+    a libtorrent session in the foreground; it writes its status to
+    STATUS_FILE every second and leaves cleanly on SIGTERM
+bt.py tr-add RPC_URL TORRENT SAVE_PATH [verify]
+    add to transmission-daemon; "verify" checks the local data first
+bt.py qb-add WEBUI_URL TORRENT SAVE_PATH
+    add to qbittorrent-nox
+bt.py ezio-add ADDR TORRENT SAVE_PATH [seed]
+bt.py ezio-shutdown ADDR
+    EZIO over gRPC; needs the ezio_pb2 modules on PYTHONPATH
+bt.py wait CLIENT ENDPOINT TIMEOUT LABEL
+    wait until the torrent is complete: CLIENT is lt (ENDPOINT is the
+    status file), tr (RPC URL), qb (WebUI URL) or ezio (gRPC address)
+bt.py ping CLIENT ENDPOINT
+    exit 0 when the RPC of tr, qb or ezio answers
+bt.py qb-info WEBUI_URL
+    print the qBittorrent and libtorrent versions and the disk I/O type
+bt.py info-hash TORRENT
+"""
+import base64
+import json
+import os
+import signal
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+
+# --- libtorrent ------------------------------------------------------------
+
+def alert_mask(lt):
+    if hasattr(lt, 'alert_category'):
+        c = lt.alert_category
+        return c.error | c.status | c.storage | c.tracker | c.connect
+    c = lt.alert.category_t
+    return (c.error_notification | c.status_notification | c.storage_notification
+            | c.tracker_notification)
+
+
+def lt_run(torrent, save_path, port, status_file):
+    import libtorrent as lt
+    # The bindings take the default disk I/O of the library: mmap in 2.x.
+    major = int(lt.__version__.split('.')[0])
+    print('libtorrent %s, disk I/O: %s' % (
+        lt.__version__, 'mmap (2.x default)' if major >= 2 else 'pread/pwrite (1.x)'), flush=True)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    ses = lt.session({
+        'listen_interfaces': '127.0.0.1:%d' % int(port),
+        'enable_dht': False,
+        'enable_lsd': False,
+        'enable_upnp': False,
+        'enable_natpmp': False,
+        # Seeder and leecher share 127.0.0.1.
+        'allow_multiple_connections_per_ip': True,
+        'alert_mask': alert_mask(lt),
+        'user_agent': 'ezio-fuse-e2e',
+    })
+    atp = lt.add_torrent_params()
+    atp.ti = lt.torrent_info(torrent)
+    atp.save_path = save_path
+    h = ses.add_torrent(atp)
+    last = 0.0
+    while not stop:
+        for a in ses.pop_alerts():
+            print('alert %s: %s' % (type(a).__name__, a.message()), flush=True)
+        now = time.monotonic()
+        if now - last >= 1:
+            last = now
+            s = h.status()
+            st = {
+                'progress': s.progress,
+                'state': str(s.state),
+                'finished': bool(s.is_finished),
+                'seeding': bool(s.is_seeding),
+                'peers': s.num_peers,
+                'done': s.total_done,
+                'wanted': s.total_wanted,
+                'error': s.errc.message() if s.errc.value() else '',
+                'time': time.time(),
+            }
+            tmp = status_file + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(st, f)
+            os.replace(tmp, status_file)
+        time.sleep(0.2)
+    print('stop: remove the torrent and close the session', flush=True)
+    ses.remove_torrent(h)
+    end = time.monotonic() + 30
+    removed = False
+    while not removed and time.monotonic() < end:
+        ses.wait_for_alert(500)
+        for a in ses.pop_alerts():
+            print('alert %s: %s' % (type(a).__name__, a.message()), flush=True)
+            removed = removed or isinstance(a, lt.torrent_removed_alert)
+    ses.pause()
+    del ses
+    print('session closed', flush=True)
+
+
+# --- HTTP helpers ----------------------------------------------------------
+
+def http(url, data=None, headers=None, timeout=30):
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+# --- Transmission ----------------------------------------------------------
+
+_TR_SESSION = {}
+
+
+def tr_rpc(url, method, **args):
+    body = json.dumps({'method': method, 'arguments': args}).encode()
+    for _ in range(2):
+        hdr = {'Content-Type': 'application/json'}
+        if url in _TR_SESSION:
+            hdr['X-Transmission-Session-Id'] = _TR_SESSION[url]
+        try:
+            out = json.loads(http(url, body, hdr))
+        except urllib.error.HTTPError as e:
+            # 409 hands out the session id for the next request.
+            if e.code == 409:
+                _TR_SESSION[url] = e.headers['X-Transmission-Session-Id']
+                continue
+            raise
+        if out.get('result') != 'success':
+            raise RuntimeError('transmission %s: %s' % (method, out.get('result')))
+        return out.get('arguments', {})
+    raise RuntimeError('transmission: no session id')
+
+
+def tr_add(url, torrent, save_path, verify=False):
+    with open(torrent, 'rb') as f:
+        meta = base64.b64encode(f.read()).decode()
+    r = tr_rpc(url, 'torrent-add', metainfo=meta, **{'download-dir': save_path,
+                                                      'paused': verify})
+    t = r.get('torrent-added') or r.get('torrent-duplicate')
+    print('transmission added id %s' % t['id'])
+    if verify:
+        tr_rpc(url, 'torrent-verify', ids=[t['id']])
+        tr_rpc(url, 'torrent-start', ids=[t['id']])
+
+
+TR_FIELDS = ['id', 'percentDone', 'status', 'error', 'errorString',
+             'leftUntilDone', 'peersConnected', 'haveValid', 'recheckProgress']
+
+
+def tr_status(url):
+    ts = tr_rpc(url, 'torrent-get', fields=TR_FIELDS)['torrents']
+    if len(ts) != 1:
+        return None, 'torrents: %d' % len(ts), str(ts)
+    t = ts[0]
+    # error 3 is a local error such as an I/O error; 1 and 2 are tracker ones.
+    if t['error'] == 3:
+        raise RuntimeError('transmission local error: %s' % t['errorString'])
+    # status 5 and 6: queued to seed and seeding; 1 and 2: verify.
+    done = t['percentDone'] >= 1 and t['leftUntilDone'] == 0 and t['status'] in (5, 6)
+    return done, t['percentDone'], json.dumps(t)
+
+
+# --- qBittorrent -----------------------------------------------------------
+
+def qb_add(url, torrent, save_path):
+    boundary = uuid.uuid4().hex
+    fields = {'savepath': save_path, 'autoTMM': 'false', 'contentLayout': 'Original',
+              'skip_checking': 'false', 'paused': 'false', 'stopped': 'false',
+              'root_folder': 'true'}
+    parts = []
+    for k, v in fields.items():
+        parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                      % (boundary, k, v)).encode())
+    with open(torrent, 'rb') as f:
+        data = f.read()
+    parts.append(('--%s\r\nContent-Disposition: form-data; name="torrents"; '
+                  'filename="%s"\r\nContent-Type: application/x-bittorrent\r\n\r\n'
+                  % (boundary, os.path.basename(torrent))).encode() + data + b'\r\n')
+    parts.append(('--%s--\r\n' % boundary).encode())
+    out = http(url + '/api/v2/torrents/add', b''.join(parts),
+               {'Content-Type': 'multipart/form-data; boundary=%s' % boundary})
+    print('qbittorrent add: %s' % out.decode(errors='replace'))
+    if out.strip() not in (b'Ok.', b''):
+        raise RuntimeError('qbittorrent refused the torrent')
+
+
+QB_DONE = ('uploading', 'stalledUP', 'queuedUP', 'forcedUP', 'pausedUP', 'stoppedUP')
+
+
+def qb_status(url):
+    ts = json.loads(http(url + '/api/v2/torrents/info'))
+    if len(ts) != 1:
+        return None, 'torrents: %d' % len(ts), ''
+    t = ts[0]
+    if t['state'] in ('error', 'missingFiles'):
+        raise RuntimeError('qbittorrent state %s' % t['state'])
+    keys = ('state', 'progress', 'num_seeds', 'num_leechs', 'downloaded', 'uploaded',
+            'amount_left', 'save_path', 'content_path')
+    done = t['progress'] >= 1 and t['amount_left'] == 0 and t['state'] in QB_DONE
+    return done, t['progress'], json.dumps({k: t.get(k) for k in keys})
+
+
+# --- libtorrent status file -------------------------------------------------
+
+def lt_status(path):
+    try:
+        with open(path) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return None, 0, 'no status yet'
+    if s['error']:
+        raise RuntimeError('libtorrent error: %s' % s['error'])
+    if time.time() - s['time'] > 30:
+        raise RuntimeError('libtorrent status is stale: the client hangs or died')
+    done = s['progress'] >= 1 and s['seeding']
+    return done, s['progress'], json.dumps(s)
+
+
+# --- EZIO --------------------------------------------------------------------
+
+def ezio_stub(addr):
+    import grpc
+    import ezio_pb2_grpc
+    return ezio_pb2_grpc.EZIOStub(grpc.insecure_channel(addr))
+
+
+def ezio_add(addr, torrent, save_path, seed=False):
+    import ezio_pb2
+    r = ezio_pb2.AddRequest(save_path=save_path, seeding_mode=seed,
+                            max_uploads=4, max_connections=8)
+    with open(torrent, 'rb') as f:
+        r.torrent = f.read()
+    ezio_stub(addr).AddTorrent(r, timeout=30)
+
+
+def ezio_shutdown(addr):
+    import grpc
+    import ezio_pb2
+    try:
+        ezio_stub(addr).Shutdown(ezio_pb2.Empty(), timeout=10)
+    except grpc.RpcError as e:
+        # The server can close the channel before it answers.
+        print('shutdown: %s' % e.code())
+
+
+def ezio_status(addr):
+    import ezio_pb2
+    ts = ezio_stub(addr).GetTorrentStatus(ezio_pb2.UpdateRequest(), timeout=10).torrents
+    if len(ts) != 1:
+        return None, 'torrents: %d' % len(ts), ''
+    t = list(ts.values())[0]
+    done = t.is_finished and t.progress >= 1
+    return done, t.progress, 'progress=%.4f peers=%d done=%d total=%d' % (
+        t.progress, t.num_peers, t.total_done, t.total)
+
+
+# --- wait --------------------------------------------------------------------
+
+STATUS = {'lt': lt_status, 'tr': tr_status, 'qb': qb_status, 'ezio': ezio_status}
+
+
+def wait(client, endpoint, timeout, label):
+    fn = STATUS[client]
+    start = time.monotonic()
+    last = -100.0
+    detail = ''
+    while True:
+        el = time.monotonic() - start
+        try:
+            done, progress, detail = fn(endpoint)
+        except (OSError, urllib.error.URLError) as e:
+            done, progress, detail = None, 0, 'not reachable: %s' % e
+        if done:
+            print('%s complete after %.1f s: %s' % (label, el, detail), flush=True)
+            return
+        if el - last >= 10:
+            last = el
+            print('%s %.0f s: %s' % (label, el, detail), flush=True)
+        if el > timeout:
+            sys.exit('%s: timeout after %.0f s: %s' % (label, el, detail))
+        time.sleep(1)
+
+
+def ping(client, endpoint):
+    try:
+        if client == 'tr':
+            tr_rpc(endpoint, 'session-get')
+        elif client == 'qb':
+            http(endpoint + '/api/v2/app/version', timeout=5)
+        elif client == 'ezio':
+            import ezio_pb2
+            ezio_stub(endpoint).GetTorrentStatus(ezio_pb2.UpdateRequest(), timeout=5)
+        else:
+            sys.exit('ping: unknown client %s' % client)
+    except Exception as e:  # noqa: BLE001 - any failure means not ready yet
+        sys.exit('not ready: %s' % e)
+
+
+# qBittorrent preference disk_io_type.
+QB_DISK_IO = {0: 'default (mmap with libtorrent 2.x on Linux)', 1: 'mmap', 2: 'posix (pread/pwrite)',
+              3: 'simple pread/pwrite'}
+
+
+def qb_info(url):
+    ver = http(url + '/api/v2/app/version').decode()
+    build = json.loads(http(url + '/api/v2/app/buildInfo'))
+    prefs = json.loads(http(url + '/api/v2/app/preferences'))
+    dio = prefs.get('disk_io_type')
+    print('qBittorrent %s, libtorrent %s, disk_io_type %s = %s' % (
+        ver, build.get('libtorrent'), dio, QB_DISK_IO.get(dio, 'unknown')))
+
+
+def info_hash(torrent):
+    import hashlib
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from verify import bdecode
+    with open(torrent, 'rb') as f:
+        data = f.read()
+    # The info dict is the bencoded value after the "4:info" key.
+    i = data.index(b'4:info') + 6
+    _, j = bdecode(data, i)
+    print(hashlib.sha1(data[i:j]).hexdigest())
+
+
+def main():
+    cmd, a = sys.argv[1], sys.argv[2:]
+    if cmd == 'lt-run':
+        lt_run(*a)
+    elif cmd == 'tr-add':
+        tr_add(a[0], a[1], a[2], len(a) > 3 and a[3] == 'verify')
+    elif cmd == 'qb-add':
+        qb_add(*a)
+    elif cmd == 'ezio-add':
+        ezio_add(a[0], a[1], a[2], len(a) > 3 and a[3] == 'seed')
+    elif cmd == 'ezio-shutdown':
+        ezio_shutdown(a[0])
+    elif cmd == 'wait':
+        wait(a[0], a[1], float(a[2]), a[3])
+    elif cmd == 'ping':
+        ping(a[0], a[1])
+    elif cmd == 'qb-info':
+        qb_info(a[0])
+    elif cmd == 'info-hash':
+        info_hash(a[0])
+    else:
+        sys.exit('unknown command: %s' % cmd)
+
+
+if __name__ == '__main__':
+    main()

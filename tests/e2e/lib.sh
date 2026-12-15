@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# shellcheck shell=bash
+# Shared helpers of the end-to-end tests. Source this file, do not run it.
+#
+# Environment:
+#   EZIO_FUSE_BIN  ezio-fuse binary (default: ./ezio-fuse of the repository)
+#   LOG_DIR        logs, kept after the run (default: ./e2e-logs)
+#   WORK_DIR       images and mount points (default: new dir under /var/tmp)
+#   KEEP_WORK=1    keep WORK_DIR after the run
+
+E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$E2E_DIR/../.." && pwd)
+EZIO_FUSE_BIN=$(realpath "${EZIO_FUSE_BIN:-$REPO/ezio-fuse}")
+LOG_DIR=${LOG_DIR:-$PWD/e2e-logs}
+mkdir -p "$LOG_DIR"
+LOG_DIR=$(cd "$LOG_DIR" && pwd)
+WORK_DIR=${WORK_DIR:-$(mktemp -d /var/tmp/ezio-fuse-e2e.XXXXXX)}
+mkdir -p "$WORK_DIR"
+# Seconds to wait for a mount, a start or a stop.
+WAIT_TIMEOUT=${WAIT_TIMEOUT:-60}
+
+LOOPS=()
+MOUNTS=()
+PIDS=()
+declare -A FUSE_PID=()
+declare -A FUSE_MNT=()
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+die() {
+	log "FAIL: $*"
+	exit 1
+}
+
+need_root() {
+	[[ $(id -u) == 0 ]] || die "run as root: loop devices and mounts need it"
+}
+
+need_cmd() {
+	local c
+	for c in "$@"; do
+		command -v "$c" > /dev/null || die "missing command: $c"
+	done
+}
+
+# alive PID: true while the process runs (a zombie counts as ended).
+alive() {
+	local st
+	st=$(sed 's/.*) //' "/proc/$1/stat" 2> /dev/null) || return 1
+	[[ ${st%% *} != Z ]]
+}
+
+# wait_until TIMEOUT DESCRIPTION COMMAND...: poll COMMAND every 0.5 s.
+wait_until() {
+	local t=$1 desc=$2
+	shift 2
+	local end=$((SECONDS + t))
+	until "$@"; do
+		((SECONDS < end)) || die "timeout after $t s: $desc"
+		sleep 0.5
+	done
+}
+
+# wait_exit PID TIMEOUT DESCRIPTION: wait for a child, set EXIT_RC.
+wait_exit() {
+	local pid=$1 t=$2 desc=$3
+	local end=$((SECONDS + t))
+	while alive "$pid"; do
+		((SECONDS < end)) || die "$desc did not exit within $t s"
+		sleep 0.5
+	done
+	EXIT_RC=0
+	wait "$pid" || EXIT_RC=$?
+}
+
+# new_loop FILE: attach FILE to a free loop device and print the device.
+new_loop() {
+	local dev
+	dev=$(losetup --find --show "$1") || die "losetup failed for $1"
+	LOOPS+=("$dev")
+	echo "$dev"
+}
+
+# random_file PATH MIB: a file of random bytes.
+random_file() {
+	head -c "$(($2 * 1024 * 1024))" /dev/urandom > "$1"
+	[[ $(stat -c %s "$1") == $(($2 * 1024 * 1024)) ]] || die "short random file $1"
+}
+
+dev_sha() { sha256sum "$1" | awk '{print $1}'; }
+
+fuse_ready() {
+	local name=$1
+	alive "${FUSE_PID[$name]}" || die "ezio-fuse $name exited before it was mounted"
+	grep -qw mounted "$LOG_DIR/fuse-$name.log" && mountpoint -q "${FUSE_MNT[$name]}"
+}
+
+# start_fuse NAME DEVICE MOUNTPOINT [FLAG...]: start ezio-fuse in the
+# background and wait for its "mounted" log line and the mount.
+start_fuse() {
+	local name=$1 dev=$2 mnt=$3
+	shift 3
+	mkdir -p "$mnt"
+	log "start ezio-fuse $name: --device $dev $* $mnt"
+	"$EZIO_FUSE_BIN" --device "$dev" "$@" "$mnt" < /dev/null > "$LOG_DIR/fuse-$name.log" 2>&1 &
+	FUSE_PID[$name]=$!
+	FUSE_MNT[$name]=$mnt
+	PIDS+=("$!")
+	MOUNTS+=("$mnt")
+	wait_until "$WAIT_TIMEOUT" "ezio-fuse $name mount" fuse_ready "$name"
+	log "ezio-fuse $name mounted (pid ${FUSE_PID[$name]})"
+}
+
+# stop_fuse NAME [SIGNAL]: signal ezio-fuse and require exit code 0 and
+# no mount left.
+stop_fuse() {
+	local name=$1 sig=${2:-TERM}
+	log "stop ezio-fuse $name with SIG$sig"
+	kill "-$sig" "${FUSE_PID[$name]}"
+	wait_exit "${FUSE_PID[$name]}" "$WAIT_TIMEOUT" "ezio-fuse $name"
+	((EXIT_RC == 0)) || die "ezio-fuse $name exited with $EXIT_RC after SIG$sig"
+	! mountpoint -q "${FUSE_MNT[$name]}" || die "ezio-fuse $name left its mount"
+	log "ezio-fuse $name exited with 0"
+}
+
+dump_logs() {
+	local f
+	for f in "$LOG_DIR"/*.log; do
+		[[ -f $f ]] || continue
+		echo "===== $f (last 100 lines)"
+		tail -n 100 "$f"
+	done
+}
+
+cleanup() {
+	local rc=$? i pid
+	set +e
+	exec 9<&- 2> /dev/null
+	for pid in "${PIDS[@]}"; do
+		kill -TERM "$pid" 2> /dev/null
+	done
+	for pid in "${PIDS[@]}"; do
+		for _ in $(seq 20); do
+			alive "$pid" || break
+			sleep 0.5
+		done
+		kill -KILL "$pid" 2> /dev/null
+	done
+	for ((i = ${#MOUNTS[@]} - 1; i >= 0; i--)); do
+		if mountpoint -q "${MOUNTS[$i]}"; then
+			umount "${MOUNTS[$i]}" 2> /dev/null || umount -l "${MOUNTS[$i]}"
+		fi
+	done
+	for pid in "${PIDS[@]}"; do
+		wait "$pid" 2> /dev/null
+	done
+	for ((i = ${#LOOPS[@]} - 1; i >= 0; i--)); do
+		losetup -d "${LOOPS[$i]}" 2> /dev/null
+	done
+	if ((rc != 0)); then
+		dump_logs
+		log "FAILED with exit code $rc; logs are in $LOG_DIR"
+	fi
+	if [[ ${KEEP_WORK:-0} != 1 ]]; then
+		rm -rf "$WORK_DIR"
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
