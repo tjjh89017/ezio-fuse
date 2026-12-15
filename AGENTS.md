@@ -1,0 +1,82 @@
+# AGENTS.md
+
+Onboarding for coding agents and new contributors. Read this first.
+
+## Intent
+
+ezio-fuse is a FUSE filesystem in Go. It shows a raw block device as files
+named by a hex byte offset, so that a standard BitTorrent client can seed and
+restore EZIO disk images directly. README.md describes the user view and the
+full semantics table.
+
+## Layout
+
+| Path | Content |
+| --- | --- |
+| `cmd/ezio-fuse/main.go` | Command line, signals, unmount, final sync, exit code |
+| `internal/blockdev` | Open the device (type and size checks, `O_EXCL`), `pwrite` loop, sync with a latched error |
+| `internal/filesystem` | Name parser, go-fuse nodes, virtual sizes, unit and mounted tests |
+| `tests/e2e` | End-to-end tests on loop devices: the command line, and transfers between libtorrent, Transmission, qBittorrent and EZIO |
+| `.github` | CI workflows and actions |
+
+## Commands
+
+```sh
+make build    # static binary ./ezio-fuse
+make test     # go test -race -cover ./...
+make vet
+make lint     # golangci-lint, config in .golangci.yml
+make fmt
+```
+
+The mounted tests in `internal/filesystem` need `/dev/fuse`. They skip
+without it, and fail instead when `CI` is set.
+
+## Semantics that must not change
+
+- No torrent knowledge: no `.torrent`, no manifest, no file list. The daemon
+  only opens, reads and writes files whose name is a hex number.
+- Physical offset = offset from the name + file offset.
+- Every name with the same value maps to the same inode (`0`, `00`, ...), and
+  all nodes of one offset share one virtual size for the whole mount.
+- Errors on overflow: a malformed name gives `ENOENT` (lookup) or `EINVAL`
+  (create); an offset at or above the device size, or above int64, gives
+  `ENXIO`; truncate past the device end gives `EFBIG`; a write or fallocate
+  past it gives `ENOSPC`. Check every addition for overflow.
+- A write that crosses the device end writes nothing.
+- The byte ranges that clients use in different files do not overlap. The
+  daemon relies on it and takes no lock on data. It cannot check it, because
+  a name has no length.
+- truncate, chmod, chown, utimens and fallocate (mode 0, `KEEP_SIZE`) never
+  change disk data; unlink, rename, mkdir, rmdir, symlink, link and mknod
+  give `EPERM`. Read-only gives `EROFS` for every change.
+- fsync syncs the device and returns the error. The first sync error is kept,
+  so the final sync at unmount fails too and the daemon exits non-zero.
+- Constant mtime, long cache timeouts, write-through I/O, no writeback cache.
+
+## Conventions
+
+- Go 1.27 or newer. Dependencies: go-fuse v2, zerolog, x/sys. No testify, no
+  cobra; tests are table tests with the standard library.
+- Every Go file starts with `// SPDX-License-Identifier: GPL-2.0-or-later`.
+- Write full words in identifiers, for example `Inode` and not `Ino`. Usual
+  short Go names (`ctx`, `err`, `buf`, `off`, `fd`, `n`) are fine. Fields of
+  external APIs keep their names.
+- Comments are short English, one to three lines, and say only what the code
+  does not show. Use ASCII arrows (`->`), no emoji.
+- Code must not point to a document section, and must not contain the
+  section sign character.
+- Commit with `git commit -s` and a conventional commit subject
+  (`feat:`, `fix:`, `test:`, `docs:`, `ci:`, `chore:`).
+- No AI attribution in commits, pull requests or code.
+- Rebase only; no merge commits.
+- Never `git add -A` or `git add .`; add explicit paths.
+- Reference issues with `Refs #N`, not `Closes #N`.
+
+## How CI tests it
+
+CI runs `make test` as root with `CI` set, so the mounted tests in
+`internal/filesystem` run against a real FUSE mount of a regular file. It
+also runs golangci-lint, builds the release binaries, and runs the
+end-to-end tests in `tests/e2e` on loop devices, with a seeder and a leecher
+for each pair of clients.
