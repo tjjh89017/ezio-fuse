@@ -5,6 +5,7 @@
 *.so
 *.dylib
 /ezio-fuse
+/ezio-fuse-*
 
 # Test binary, built with `go test -c`
 *.test

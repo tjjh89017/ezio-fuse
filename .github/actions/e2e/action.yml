@@ -9,17 +9,21 @@ inputs:
     description: 'Architecture of the ezio-fuse build artifact'
     required: true
   seeder:
-    description: 'transfer: libtorrent, transmission, qbittorrent or ezio'
+    description: 'transfer: libtorrent, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   leecher:
-    description: 'transfer: libtorrent, transmission, qbittorrent or ezio'
+    description: 'transfer: libtorrent, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   block-size:
     description: 'transfer: ext4 block size of the source, 1024 or 4096'
     required: false
     default: '4096'
+  aria2-alloc:
+    description: 'transfer: --file-allocation of an aria2 leecher'
+    required: false
+    default: 'prealloc'
   logs-name:
     description: 'Name of the log artifact'
     required: true
@@ -32,6 +36,9 @@ runs:
       run: |
         echo "kernel $(uname -r), $(uname -m), page size $(getconf PAGESIZE)"
         grep PRETTY_NAME /etc/os-release
+        nproc
+        free -g
+        df -h
 
     - name: Download ezio-fuse
       uses: actions/download-artifact@v8
@@ -58,6 +65,8 @@ runs:
             pkgs+=(transmission-daemon) ;; esac
           case " $SEEDER $LEECHER " in *" qbittorrent "*)
             pkgs+=(qbittorrent-nox) ;; esac
+          case " $SEEDER $LEECHER " in *" aria2 "*)
+            pkgs+=(aria2) ;; esac
           # Build and run dependencies of EZIO, as its loopback CI has them.
           case " $SEEDER $LEECHER " in *" ezio "*)
             pkgs+=(build-essential cmake make libssl-dev libgrpc-dev libgrpc++-dev
@@ -119,6 +128,7 @@ runs:
         SEEDER: ${{ inputs.seeder }}
         LEECHER: ${{ inputs.leecher }}
         BLOCK_SIZE: ${{ inputs.block-size }}
+        ARIA2_ALLOC: ${{ inputs.aria2-alloc }}
       run: |
         set -euo pipefail
         bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
@@ -126,7 +136,7 @@ runs:
         # sudo-rs of the runner ignores -E, so env passes each value.
         vars=("PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/e2e-logs"
           "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
-          "BLOCK_SIZE=$BLOCK_SIZE")
+          "BLOCK_SIZE=$BLOCK_SIZE" "ARIA2_ALLOC=$ARIA2_ALLOC")
         case "$SUITE" in
           cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
           fileops)
@@ -135,6 +145,21 @@ runs:
           transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
           *) echo "unknown suite: $SUITE"; exit 1 ;;
         esac
+
+    - name: Write job summary
+      if: always()
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/e2e-logs"
+        if compgen -G "$dir/*.out" > /dev/null; then
+          {
+            echo '```'
+            grep -h -E 'FAIL|passed|width|extents with|gaps between|sizes of|storage of|disk I/O|disk_io_type|compared|zero runs|O_DIRECT|delta mode|transferred|exits with|across the device end|fallocate|loopback only|download took|libtorrent [0-9]|seed ' "$dir"/*.out "$dir"/*.txt 2> /dev/null | head -n 80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "No summary: the test stopped before it wrote a log." >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: Upload logs
       if: always()

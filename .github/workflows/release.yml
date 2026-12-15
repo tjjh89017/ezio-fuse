@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          # The version comes from git describe.
+          # The Go toolchain reads the version from the git tags.
           fetch-depth: 0
       - name: Build
         id: build

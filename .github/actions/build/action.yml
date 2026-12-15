@@ -15,7 +15,7 @@ inputs:
     description: 'Go version for setup-go'
     required: true
   tag:
-    description: 'Tag to append to the binary name'
+    description: 'Release tag: appended to the binary name and required as the stamped version'
     required: false
     default: ''
 
@@ -68,4 +68,23 @@ runs:
         # Release binaries must run on any distribution.
         if [ "$GOOS" = linux ]; then
           echo "$info" | grep -q 'statically linked' || { echo "not a static binary"; exit 1; }
+        fi
+
+    # go build stamps the module version from the git tags of the checkout.
+    - name: Check the stamped version
+      shell: bash
+      env:
+        BINARY_NAME: ${{ steps.build-info.outputs.binary-name }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        line=$(go version -m "$BINARY_NAME" | awk '$1 == "mod"')
+        echo "$line"
+        version=$(echo "$line" | awk '{print $3}')
+        if [ -n "$TAG" ]; then
+          [ "$version" = "$TAG" ] || { echo "stamped version $version is not the tag $TAG"; exit 1; }
+        else
+          case "$version" in
+            "" | "(devel)" | *+dirty*) echo "bad stamped version: '$version'"; exit 1 ;;
+          esac
         fi
