@@ -1030,3 +1030,67 @@ func TestMountedConcurrentWrites(t *testing.T) {
 		t.Errorf("size after concurrent growth = %d, want %d", size, growEnd)
 	}
 }
+
+// alignedBuffer returns a buffer of size bytes that starts at a page
+// boundary, as O_DIRECT needs.
+func alignedBuffer(size int) []byte {
+	buf := make([]byte, size+pageSize)
+	shift := (pageSize - int(uintptr(unsafe.Pointer(&buf[0]))%pageSize)) % pageSize
+	return buf[shift : shift+size]
+}
+
+const pageSize = 4096
+
+// TestMountedUnalignedRead reads files whose device offset is not page
+// aligned, up to a tail that is not a page multiple. The kernel takes a short
+// READ reply as the end of the file and shrinks the file size. A splice of
+// such a range into a pipe without one spare page comes back short, so the
+// daemon must fill every reply itself.
+func TestMountedUnalignedRead(t *testing.T) {
+	m := mount(t, false)
+	// 4087 bytes into a page: the data of n full pages touches n+1 pages.
+	const off = 0xff7
+	name := fmt.Sprintf("%x", off)
+
+	// One O_DIRECT read is one READ request of the same size. 254 pages and
+	// 100 bytes touch 256 pages: with the reply header, one page more than
+	// the largest pipe of go-fuse (pipe-max-size, 1 MiB by default).
+	t.Run("direct", func(t *testing.T) {
+		const size = 254*pageSize + 100
+		m.create(t, name, size)
+		defer func() { _ = syscall.Unlink(m.path(name)) }()
+		f := m.open(t, name, os.O_RDONLY|syscall.O_DIRECT, 0)
+		buf := alignedBuffer(size)
+		// One pread, because os.File.ReadAt would hide a short read.
+		n, err := unix.Pread(int(f.Fd()), buf, 0)
+		if err != nil || n != size {
+			t.Fatalf("O_DIRECT pread = %d, %v, want %d bytes", n, err, size)
+		}
+		if !bytes.Equal(buf, m.data[off:off+size]) {
+			t.Error("O_DIRECT pread returned wrong data")
+		}
+	})
+
+	// Buffered reads end in a tail of n pages and 100 bytes, where n+2 is a
+	// pipe size of go-fuse in pages.
+	for _, pages := range []int{14, 30, 62, 126, 254} {
+		t.Run(fmt.Sprintf("buffered %d pages", pages), func(t *testing.T) {
+			size := pages*pageSize + 100
+			m.create(t, name, int64(size))
+			defer func() { _ = syscall.Unlink(m.path(name)) }()
+			got, err := os.ReadFile(m.path(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != size {
+				t.Fatalf("read %d bytes, want %d: a short reply ended the file", len(got), size)
+			}
+			if !bytes.Equal(got, m.data[off:off+size]) {
+				t.Error("read returned wrong data")
+			}
+			if st := stat(t, m.path(name)); st.Size != int64(size) {
+				t.Errorf("size after the read = %d, want %d", st.Size, size)
+			}
+		})
+	}
+}

@@ -11,7 +11,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
 
@@ -193,16 +192,6 @@ func (d *Device) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	return d.file.ReadAt(p, at)
-}
-
-// ReadResult returns a FUSE read result for size bytes at off. The kernel
-// splices the data from the device, and falls back to pread.
-func (d *Device) ReadResult(off int64, size int) (fuse.ReadResult, error) {
-	at, err := d.physical(off, size)
-	if err != nil {
-		return nil, err
-	}
-	return fuse.ReadResultFd(uintptr(d.fd), at, size), nil
 }
 
 // WriteAt writes all of p at off. It retries short writes and EINTR, and
