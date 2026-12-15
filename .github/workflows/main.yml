@@ -20,6 +20,8 @@ env:
   GO_VERSION: "stable"
   APP: "ezio-fuse"
 
+# The ruleset of main requires the checks Lint, Test, Deadlock test, Build
+# and E2E by these job names. Keep them; a rename needs a ruleset change.
 jobs:
   lint:
     name: Lint
