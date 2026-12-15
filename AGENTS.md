@@ -56,7 +56,12 @@ without it, and fail instead when `CI` is set.
   a name has no length.
 - truncate, chmod, chown, utimens and fallocate (mode 0, `KEEP_SIZE`) never
   change disk data; rename, mkdir, rmdir, symlink, link and mknod give
-  `EPERM`. Read-only gives `EROFS` for every change.
+  `EPERM`.
+- Read-only is enforced by the daemon, not by the `ro` mount option: a
+  seeder may open `O_RDWR` and truncate to a size from 1 to the size limit
+  (this inode only). Every other change gives `EROFS`, and the device fd is
+  `O_RDONLY`.
+- A create of a malformed name is logged as a warning, once for each name.
 - fsync syncs the device and returns the error. The first sync error is kept,
   so the final sync at unmount fails too and the daemon exits non-zero.
 - Constant mtime, long cache timeouts, write-through I/O, no writeback cache.
