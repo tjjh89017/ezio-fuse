@@ -41,10 +41,16 @@ grep fuse /proc/self/mountinfo || true
 for c in /sys/fs/fuse/connections/*; do
 	[[ -e $c/abort ]] && echo 1 | sudo tee "$c/abort" > /dev/null
 done
+# SIGQUIT to the oldest test process only: the Go runtime prints every
+# goroutine, and go test prints that output when the binary has exited.
 for p in $tests; do
 	sudo kill -QUIT "$p" 2> /dev/null
+	break
 done
-sleep 20
+for _ in $(seq 60); do
+	kill -0 "$pid" 2> /dev/null || break
+	sleep 1
+done
 sudo pkill -KILL -f '\.test( |$)'
 # shellcheck disable=SC2086
 sudo kill -KILL "$pid" $tests 2> /dev/null
