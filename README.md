@@ -42,6 +42,22 @@ client sets the length of each file with truncate, as BitTorrent clients do.
 
 ## Permissions
 
+### The easy way: root
+
+Run ezio-fuse with `sudo`. Root needs no `setfacl`, no change in
+`/etc/fuse.conf` and no `fusermount3`.
+
+- The client also runs as root: no `--allow-other` is needed.
+- The client runs as an ordinary user or as a service user: add
+  `--allow-other`. Root needs no `user_allow_other` for it.
+
+[Quick start](#quick-start) has the commands. The cost: root can open every
+disk, and a wrong `--device` with `--read-write` overwrites that disk. Check
+the device with `lsblk` first. A device with a mounted filesystem is refused
+with `EBUSY`, but an unmounted one is not.
+
+### Minimum permissions
+
 Root is not needed. ezio-fuse needs only these permissions:
 
 | Task | Minimum permission |
@@ -102,43 +118,48 @@ make test               # go test -race -cover ./...
 
 ## Quick start
 
-```sh
-sudo mkdir -p /mnt/ezio/sda1
-sudo ezio-fuse --device /dev/sda1 /mnt/ezio/sda1    # read-only
-sudo ls -l /mnt/ezio/sda1/0                        # the whole partition
-sudo cmp -n 1048576 /mnt/ezio/sda1/100000 /dev/sda1 0 1048576   # same bytes
-```
-
-The daemon stays in the foreground and logs a line with `mounted` when the
-mount is ready. Stop it with Ctrl-C, `kill` (SIGTERM) or `umount`.
-
-## Seeding and restoring with a standard client
-
 Mount the device on `<save path>/<torrent name>`. For a torrent named `sda1`
 and the save path `/mnt/ezio`, mount on `/mnt/ezio/sda1`. The client then
 finds each file of the torrent in the mount, and its own files, such as
 `.parts` or resume data, stay outside the mount.
 
-These examples run ezio-fuse as root with `--allow-other`, so that a client
-that runs as another user can use the mount. See [Permissions](#permissions)
-to run without root.
+These commands run ezio-fuse as root. Drop `--allow-other` when the client
+also runs as root. See [Permissions](#permissions) to run without root.
+Check the device first: `lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS`.
 
 Seed from a source disk that nothing changes, read-only:
 
 ```sh
-sudo ezio-fuse --device /dev/sda1 --allow-other /mnt/ezio/sda1
+sudo -v
+sudo mkdir -p /mnt/ezio/sda1
+sudo ezio-fuse --device /dev/sda1 --allow-other /mnt/ezio/sda1 &
+pid=$!
+# Wait for the log line with "mounted". The file 0 is the whole partition.
+sudo cmp -n 1048576 /mnt/ezio/sda1/100000 /dev/sda1 0 1048576 && echo same bytes
 # Add the torrent to the client with save path /mnt/ezio, and seed.
+# When done, stop the client, then:
+sudo umount /mnt/ezio/sda1
+wait "$pid"; echo "ezio-fuse exit code: $?"
 ```
 
 Restore to a target disk:
 
 ```sh
-sudo ezio-fuse --device /dev/sdb1 --read-write --allow-other /mnt/ezio/sda1
-# Add the torrent with save path /mnt/ezio and download.
+sudo -v
+sudo mkdir -p /mnt/ezio/sda1
+sudo ezio-fuse --device /dev/sdb1 --read-write --allow-other /mnt/ezio/sda1 &
+pid=$!
+# Add the torrent to the client with save path /mnt/ezio, and download.
+# When the download is complete, stop the client, then:
+sudo umount /mnt/ezio/sda1
+wait "$pid"; echo "ezio-fuse exit code: $?"    # 0: the disk is synced
 ```
 
-100% in the client does not mean that the data is on the disk. When the
-download is complete:
+ezio-fuse stays in the foreground and logs a line with `mounted` when the
+mount is ready. Ctrl-C, SIGTERM or `umount` stops it.
+
+100% in the client does not mean that the data is on the disk. The restore
+is complete only when these steps succeed:
 
 1. Stop the client, or remove the torrent, so that it closes its files.
 2. Unmount: `sudo umount /mnt/ezio/sda1`, or send SIGTERM to ezio-fuse.
