@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fileNode is the file whose data starts at byte off of the device.
+// fileNode is the file whose data starts at byte off of the served area.
 // Physical offset = off + file offset.
 //
 // Clients use byte ranges of different files that do not overlap, so the
@@ -85,7 +85,11 @@ func (n *fileNode) Read(_ context.Context, _ fs.FileHandle, dest []byte, off int
 		return fuse.ReadResultData(nil), 0
 	}
 	count := min(int64(len(dest)), size-off)
-	return fuse.ReadResultFd(n.filesystem.device.Fd(), n.off+off, int(count)), 0
+	result, err := n.filesystem.device.ReadResult(n.off+off, int(count))
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	return result, 0
 }
 
 // Write rejects a write that crosses the device end with ENOSPC before it

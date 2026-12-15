@@ -36,10 +36,12 @@ without it, and fail instead when `CI` is set.
 
 - No torrent knowledge: no `.torrent`, no manifest, no file list. The daemon
   only opens, reads and writes files whose name is a hex number.
-- Physical offset = offset from the name + file offset.
+- Physical offset = `--offset` + offset from the name + file offset. Only
+  `internal/blockdev` adds `--offset`; the filesystem sees the served area
+  (device size - `--offset`), and every limit uses that served size.
 - Every name with the same value maps to the same inode (`0`, `00`, ...),
   and all nodes of one file share one state, so Read and Write take no lock.
-- Read-only mount: every valid name below the device size exists, ends at
+- Read-only mount: every valid name below the served size exists, ends at
   the device end, and readdir is empty.
 - Read-write mount: starts empty. A table in memory holds the files that a
   client created (size 0 at create). unlink removes a file for every
@@ -47,7 +49,7 @@ without it, and fail instead when `CI` is set.
   generation, so the kernel sees a new inode without the old page cache.
   Entry timeout is 0, so the kernel asks the daemon for each name.
 - Errors on overflow: a malformed name gives `ENOENT` (lookup) or `EINVAL`
-  (create); an offset at or above the device size, or above int64, gives
+  (create); an offset at or above the served size, or above int64, gives
   `ENXIO`; truncate past the device end gives `EFBIG`; a write or fallocate
   past it gives `ENOSPC`. Check every addition for overflow.
 - A write that crosses the device end writes nothing.

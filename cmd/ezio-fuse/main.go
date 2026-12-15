@@ -9,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -29,6 +31,7 @@ const (
 
 type commandLine struct {
 	device     string
+	offset     int64
 	readOnly   bool
 	readWrite  bool
 	allowOther bool
@@ -45,12 +48,15 @@ const helpText = `ezio-fuse shows a block device as files named by a hex byte of
 that a standard BitTorrent client can seed or restore the disk directly.
 
 Usage:
-  ezio-fuse --device PATH [--ro | --rw] [--allow-other] [--debug] MOUNTPOINT
+  ezio-fuse --device PATH [--offset N] [--ro | --rw] [--allow-other]
+            [--debug] MOUNTPOINT
   ezio-fuse --version
   ezio-fuse --help
 
 Options, before MOUNTPOINT:
   -d, --device PATH        block device or regular file to serve (required)
+  -o, --offset N           device byte where the served area starts, in
+                           decimal or 0x hex (default: 0)
   -r, --ro, --read-only    read-only (the default)
   -w, --rw, --read-write   allow writes
   -a, --allow-other        let other users use the mount (default: off)
@@ -58,10 +64,10 @@ Options, before MOUNTPOINT:
   -v, --version            print the version and exit
   -h, --help               print this help and exit
 
-Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device. Any hex name
-works, with any zero padding: 0, 00, 1A. Read-only, each name exists and
-ends at the device end. With --rw the directory starts empty, and a client
-creates its files.
+Names: MOUNTPOINT/20000 starts at byte N + 0x20000 of the device. Any hex
+name works, with any zero padding: 0, 00, 1A. Read-only, each name exists
+and ends at the device end. With --rw the directory starts empty, and a
+client creates its files.
 
 Examples:
   sudo ezio-fuse --device /dev/sda1 --ro /mnt/ezio/sda1   # seed
@@ -114,6 +120,9 @@ func newFlagSet(line *commandLine) *flag.FlagSet {
 	for _, name := range []string{"d", "device"} {
 		flags.StringVar(&line.device, name, "", "block device or regular file to serve")
 	}
+	for _, name := range []string{"o", "offset"} {
+		flags.Var((*offsetValue)(&line.offset), name, "device byte where the served area starts")
+	}
 	for _, name := range []string{"r", "ro", "read-only"} {
 		flags.BoolVar(&line.readOnly, name, false, "read-only (the default)")
 	}
@@ -164,6 +173,53 @@ func parseArgs(args []string) (commandLine, error) {
 	return line, nil
 }
 
+// offsetValue is the flag value of --offset.
+type offsetValue int64
+
+func (v *offsetValue) String() string { return strconv.FormatInt(int64(*v), 10) }
+
+func (v *offsetValue) Set(text string) error {
+	off, err := parseOffset(text)
+	if err != nil {
+		return err
+	}
+	*v = offsetValue(off)
+	return nil
+}
+
+// parseOffset reads a decimal number, or a hex number after 0x or 0X. It
+// does not guess the base: hex digits need 0x, and a decimal number with a
+// leading zero is refused, because it can be a copied file name, which is
+// hex. strconv base 0 is not used, because it accepts octal and underscores.
+func parseOffset(text string) (int64, error) {
+	digits, base := text, 10
+	if len(text) > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X') {
+		digits, base = text[2:], 16
+	}
+	if digits == "" {
+		return 0, fmt.Errorf("%q is not a number: write decimal digits, or 0x and hex digits", text)
+	}
+	for _, c := range []byte(digits) {
+		decimal := c >= '0' && c <= '9'
+		hex := (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		switch {
+		case decimal, base == 16 && hex:
+		case hex:
+			return 0, fmt.Errorf("%q has hex digits: write 0x for hex, for example 0x%s", text, digits)
+		default:
+			return 0, fmt.Errorf("%q is not a number: write decimal digits, or 0x and hex digits", text)
+		}
+	}
+	if base == 10 && len(digits) > 1 && digits[0] == '0' {
+		return 0, fmt.Errorf("%q starts with 0: write 0x for hex, or the decimal number without leading zeros", text)
+	}
+	off, err := strconv.ParseInt(digits, base, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%q is larger than %d", text, int64(math.MaxInt64))
+	}
+	return off, nil
+}
+
 // serve mounts the device and blocks until the mount ends. It returns
 // exitOK only when the mount, the unmount and the final sync succeeded.
 func serve(line commandLine, logger zerolog.Logger) int {
@@ -171,7 +227,7 @@ func serve(line commandLine, logger zerolog.Logger) int {
 	// mount unmounts right after it, instead of killing the daemon.
 	stop := &shutdown{signals: catchSignals(), logger: logger}
 
-	device, err := blockdev.Open(line.device, line.readWrite)
+	device, err := blockdev.Open(line.device, line.readWrite, line.offset)
 	if err != nil {
 		if errors.Is(err, syscall.EBUSY) {
 			err = fmt.Errorf("%w: the device is in use, for example by a mounted filesystem", err)
@@ -192,10 +248,14 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		_ = device.Close()
 		return exitError
 	}
-	logger.Info().
-		Str("device", line.device).
-		Int64("size", device.Size()).
-		Str("mode", accessMode(line.readWrite)).
+	mounted := logger.Info().Str("device", line.device)
+	if base := device.Base(); base != 0 {
+		mounted = mounted.Str("offset", fmt.Sprintf("%#x (%d)", base, base)).
+			Int64("served_size", device.Size())
+	} else {
+		mounted = mounted.Int64("size", device.Size())
+	}
+	mounted.Str("mode", accessMode(line.readWrite)).
 		Str("mountpoint", line.mountpoint).
 		Msg("mounted")
 

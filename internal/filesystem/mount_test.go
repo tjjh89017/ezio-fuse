@@ -45,8 +45,14 @@ func requireFuse(t *testing.T) {
 
 func mount(t *testing.T, readOnly bool) *mounted {
 	t.Helper()
+	return mountAt(t, readOnly, 0)
+}
+
+// mountAt mounts the backing file served from byte base.
+func mountAt(t *testing.T, readOnly bool, base int64) *mounted {
+	t.Helper()
 	requireFuse(t)
-	filesystem, backing, data := newTestFS(t, readOnly)
+	filesystem, backing, data := newTestFSAt(t, readOnly, base)
 	dir := t.TempDir()
 	server, err := filesystem.Mount(dir)
 	if err != nil {
@@ -726,6 +732,81 @@ func TestMountedStatfs(t *testing.T) {
 	if st.Flags&unix.ST_RDONLY != 0 {
 		t.Error("statfs reports a read-only mount")
 	}
+}
+
+// TestMountedOffset serves the device from a base that is not aligned. Each
+// name counts from the base, every limit uses the served size, and the bytes
+// before the base never change.
+func TestMountedOffset(t *testing.T) {
+	const base = 12345
+	const served = testDevSize - base
+
+	t.Run("read-write", func(t *testing.T) {
+		m := mountAt(t, false, base)
+		want := bytes.Clone(m.data)
+
+		f := m.open(t, "0", os.O_CREATE|os.O_RDWR, 0o644)
+		payload := []byte("served area starts here")
+		if _, err := f.WriteAt(payload, 0); err != nil {
+			t.Fatalf("write at name 0: %v", err)
+		}
+		copy(want[base:], payload)
+		got, err := os.ReadFile(m.path("00"))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Errorf("read through 00 = %q, %v, want %q", got, err, payload)
+		}
+
+		if err := f.Truncate(served); err != nil {
+			t.Errorf("truncate to the served size: %v", err)
+		}
+		if err := f.Truncate(served + 1); !errors.Is(err, syscall.EFBIG) {
+			t.Errorf("truncate past the served size = %v, want EFBIG", err)
+		}
+
+		endName := fmt.Sprintf("%x", served-100)
+		end := m.open(t, endName, os.O_CREATE|os.O_RDWR, 0o644)
+		tail := bytes.Repeat([]byte{0x5a}, 100)
+		if _, err := end.WriteAt(tail, 0); err != nil {
+			t.Errorf("write up to the device end: %v", err)
+		}
+		copy(want[testDevSize-100:], tail)
+		if _, err := end.WriteAt(append(tail, 1), 0); !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("write past the device end = %v, want ENOSPC", err)
+		}
+
+		outside, err := os.OpenFile(m.path(fmt.Sprintf("%x", served)), os.O_CREATE|os.O_RDWR, 0o644)
+		if err == nil {
+			_ = outside.Close()
+		}
+		if !errors.Is(err, syscall.ENXIO) {
+			t.Errorf("create at the served size = %v, want ENXIO", err)
+		}
+
+		var st unix.Statfs_t
+		if err := unix.Statfs(m.dir, &st); err != nil {
+			t.Fatal(err)
+		}
+		if total := st.Blocks * uint64(st.Frsize); total != served {
+			t.Errorf("statfs total = %d, want the served size %d", total, served)
+		}
+		m.checkBacking(t, want)
+	})
+
+	t.Run("read-only", func(t *testing.T) {
+		m := mountAt(t, true, base)
+		if size := stat(t, m.path("0")).Size; size != served {
+			t.Errorf("default size of 0 = %d, want the served size %d", size, served)
+		}
+		got, err := os.ReadFile(m.path("10"))
+		if err != nil || !bytes.Equal(got, m.data[base+0x10:]) {
+			t.Errorf("read of 10 = %d bytes, %v, want the data from device byte %d", len(got), err, base+0x10)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(m.path(fmt.Sprintf("%x", served)), &st); !errors.Is(err, syscall.ENXIO) {
+			t.Errorf("stat at the served size = %v, want ENXIO", err)
+		}
+		m.checkBacking(t, m.data)
+	})
 }
 
 func TestMountedFsync(t *testing.T) {

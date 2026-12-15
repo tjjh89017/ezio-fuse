@@ -7,6 +7,8 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -95,6 +97,18 @@ func TestParseArgs(t *testing.T) {
 		{name: "read-only and w", args: []string{"--device", "/dev/sda1", "--read-only", "-w", "/mnt"}, wantErr: true},
 		{name: "rw and read-only false", args: []string{"--device", "/dev/sda1", "--rw", "--read-only=false", "/mnt"}, wantErr: true},
 		{name: "unknown option", args: []string{"--device", "/dev/sda1", "--torrent", "x", "/mnt"}, wantErr: true},
+		{
+			name: "offset",
+			args: []string{"--device", "/dev/sda", "--offset", "1048576", "/mnt"},
+			want: commandLine{device: "/dev/sda", offset: 1048576, mountpoint: "/mnt"},
+		},
+		{
+			name: "short offset in hex",
+			args: []string{"-d", "/dev/sda", "-o", "0x100000", "/mnt"},
+			want: commandLine{device: "/dev/sda", offset: 0x100000, mountpoint: "/mnt"},
+		},
+		{name: "bad offset", args: []string{"-d", "/dev/sda", "-o", "AABBCC", "/mnt"}, wantErr: true},
+		{name: "empty offset", args: []string{"-d", "/dev/sda", "--offset=", "/mnt"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -115,6 +129,59 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
+func TestParseOffset(t *testing.T) {
+	tests := []struct {
+		text    string
+		want    int64
+		wantErr string
+	}{
+		{text: "0", want: 0},
+		{text: "12345", want: 12345},
+		{text: "1048576", want: 1 << 20},
+		{text: "0x0", want: 0},
+		{text: "0x3039", want: 12345},
+		{text: "0X3039", want: 12345},
+		{text: "0xaBcD", want: 0xabcd},
+		{text: "0x00010", want: 0x10},
+		{text: "9223372036854775807", want: 1<<63 - 1},
+		{text: "0x7fffffffffffffff", want: 1<<63 - 1},
+		{text: "", wantErr: "not a number"},
+		{text: "0x", wantErr: "not a number"},
+		{text: "AABBCC", wantErr: "write 0x for hex"},
+		{text: "1f", wantErr: "write 0x for hex"},
+		{text: "0100000", wantErr: "write 0x for hex"},
+		{text: "00", wantErr: "write 0x for hex"},
+		{text: "+5", wantErr: "not a number"},
+		{text: "-5", wantErr: "not a number"},
+		{text: "0x-5", wantErr: "not a number"},
+		{text: "1_000", wantErr: "not a number"},
+		{text: "0x1_0", wantErr: "not a number"},
+		{text: "0o17", wantErr: "not a number"},
+		{text: "0b101", wantErr: "write 0x for hex"},
+		{text: "1M", wantErr: "not a number"},
+		{text: "1k", wantErr: "not a number"},
+		{text: " 5", wantErr: "not a number"},
+		{text: "0x 5", wantErr: "not a number"},
+		{text: "9223372036854775808", wantErr: "larger than"},
+		{text: "0x8000000000000000", wantErr: "larger than"},
+		{text: "0x10000000000000000", wantErr: "larger than"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.text, func(t *testing.T) {
+			got, err := parseOffset(tt.text)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseOffset(%q) = %d, %v, want an error with %q", tt.text, got, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Errorf("parseOffset(%q) = %d, %v, want %d", tt.text, got, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunHelpVersionAndUsage(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -128,6 +195,7 @@ func TestRunHelpVersionAndUsage(t *testing.T) {
 		{name: "version", args: []string{"--version"}, wantCode: exitOK, wantStdout: "ezio-fuse "},
 		{name: "no arguments", wantCode: exitUsage, wantStderr: "Try 'ezio-fuse --help'"},
 		{name: "unknown option", args: []string{"--torrent", "x"}, wantCode: exitUsage, wantStderr: "Try 'ezio-fuse --help'"},
+		{name: "bad offset", args: []string{"-d", "/dev/sda", "-o", "AABBCC", "/mnt"}, wantCode: exitUsage, wantStderr: "write 0x for hex"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -203,6 +271,23 @@ func TestHelpTextColumns(t *testing.T) {
 		if len(columns[section]) != 1 {
 			t.Errorf("%s: lines start their text in %d columns: %v", section, len(columns[section]), columns[section])
 		}
+	}
+}
+
+// TestServeRejectsOffsetPastEnd checks that an offset at the device end
+// fails before the mount, with exit code 1.
+func TestServeRejectsOffsetPastEnd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "disk.img")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	args := []string{"--device", path, "--offset", "0x1000", t.TempDir()}
+	if code := run(args, io.Discard, &stderr); code != exitError {
+		t.Errorf("exit code = %d, want %d", code, exitError)
+	}
+	if !strings.Contains(stderr.String(), "offset is not before the device end") {
+		t.Errorf("stderr = %q, want the offset message", stderr.String())
 	}
 }
 

@@ -60,7 +60,7 @@ func TestOpen(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d, err := Open(tt.path, tt.writable)
+			d, err := Open(tt.path, tt.writable, 0)
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("Open() error = %v, want %v", err, tt.wantErr)
@@ -106,7 +106,7 @@ func TestWriteAt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d, err := Open(path, true)
+			d, err := Open(path, true, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +148,7 @@ func TestWriteAt(t *testing.T) {
 }
 
 func TestWriteAtReadOnly(t *testing.T) {
-	d, err := Open(writeFile(t, 4096), false)
+	d, err := Open(writeFile(t, 4096), false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestWriteAtReadOnly(t *testing.T) {
 }
 
 func TestSyncKeepsFirstError(t *testing.T) {
-	d, err := Open(writeFile(t, 4096), true)
+	d, err := Open(writeFile(t, 4096), true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,5 +184,105 @@ func TestSyncKeepsFirstError(t *testing.T) {
 	}
 	if calls != len(results) {
 		t.Errorf("fsync called %d times, want %d: each Sync must still sync", calls, len(results))
+	}
+}
+
+func TestOpenBase(t *testing.T) {
+	const size = 20000
+	path := writeFile(t, size)
+	tests := []struct {
+		name     string
+		base     int64
+		wantSize int64
+		wantErr  error
+	}{
+		{name: "zero", base: 0, wantSize: size},
+		{name: "not aligned", base: 12345, wantSize: size - 12345},
+		{name: "last byte", base: size - 1, wantSize: 1},
+		{name: "device end", base: size, wantErr: ErrBaseBeyondEnd},
+		{name: "past the end", base: math.MaxInt64, wantErr: ErrBaseBeyondEnd},
+		{name: "negative", base: -1, wantErr: unix.EINVAL},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, err := Open(path, false, tt.base)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Open() error = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = d.Close() }()
+			if d.Size() != tt.wantSize || d.Base() != tt.base {
+				t.Errorf("Size(), Base() = %d, %d, want %d, %d", d.Size(), d.Base(), tt.wantSize, tt.base)
+			}
+		})
+	}
+}
+
+// TestBaseIO checks that every offset counts from the base, and that the
+// bytes before the base never change.
+func TestBaseIO(t *testing.T) {
+	const size = 20000
+	const base = 12345
+	path := writeFile(t, size)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(path, true, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	head := []byte("head")
+	tail := []byte("tail")
+	if _, err := d.WriteAt(head, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.WriteAt(tail, d.Size()-int64(len(tail))); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Clone(before)
+	copy(want[base:], head)
+	copy(want[size-len(tail):], tail)
+	if !bytes.Equal(got, want) {
+		t.Error("the writes did not land at base + offset")
+	}
+
+	buf := make([]byte, len(head))
+	if _, err := d.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, head) {
+		t.Errorf("ReadAt(0) = %q, %v, want %q", buf, err, head)
+	}
+	result, err := d.ReadResult(d.Size()-int64(len(tail)), len(tail))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, status := result.Bytes(make([]byte, len(tail)))
+	if !status.Ok() || !bytes.Equal(data, tail) {
+		t.Errorf("ReadResult at the end = %q, %v, want %q", data, status, tail)
+	}
+
+	for _, off := range []int64{math.MaxInt64 - base + 1, math.MaxInt64} {
+		if _, err := d.WriteAt([]byte{1}, off); !errors.Is(err, unix.EFBIG) {
+			t.Errorf("WriteAt(%d) error = %v, want EFBIG", off, err)
+		}
+		if _, err := d.ReadAt([]byte{1}, off); !errors.Is(err, unix.EFBIG) {
+			t.Errorf("ReadAt(%d) error = %v, want EFBIG", off, err)
+		}
+		if _, err := d.ReadResult(off, 1); !errors.Is(err, unix.EFBIG) {
+			t.Errorf("ReadResult(%d) error = %v, want EFBIG", off, err)
+		}
+	}
+	if _, err := d.ReadResult(-1, 1); !errors.Is(err, unix.EINVAL) {
+		t.Errorf("ReadResult(-1) error = %v, want EINVAL", err)
 	}
 }

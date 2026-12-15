@@ -42,8 +42,14 @@ func newBacking(t *testing.T, size int) (string, []byte) {
 
 func newTestFS(t *testing.T, readOnly bool) (*FS, string, []byte) {
 	t.Helper()
+	return newTestFSAt(t, readOnly, 0)
+}
+
+// newTestFSAt serves the backing file from byte base.
+func newTestFSAt(t *testing.T, readOnly bool, base int64) (*FS, string, []byte) {
+	t.Helper()
 	path, data := newBacking(t, testDevSize)
-	device, err := blockdev.Open(path, !readOnly)
+	device, err := blockdev.Open(path, !readOnly, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +444,7 @@ func TestStatfs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		path, _ := newBacking(t, tt.size)
-		device, err := blockdev.Open(path, false)
+		device, err := blockdev.Open(path, false, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

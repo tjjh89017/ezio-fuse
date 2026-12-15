@@ -15,8 +15,12 @@ opens, reads and writes files whose name is a number.
 The mount is one flat directory. The physical offset of a byte is:
 
 ```text
-physical offset = offset from the name + offset in the file
+physical offset = N + offset from the name + offset in the file
 ```
+
+N is the value of `--offset`, and is 0 by default. ezio-fuse serves the
+area from byte N to the device end. The served size is device size - N, and
+every limit below uses it.
 
 A valid name has one or more hex digits (`0-9`, `a-f`, `A-F`) and nothing
 else: no `0x` prefix, no sign, no extension. Zero padding of any width is
@@ -25,7 +29,7 @@ inode, and share one page cache.
 
 The directory depends on the mode:
 
-- **Read-only (seed).** Every valid name below the device size exists, and
+- **Read-only (seed).** Every valid name below the served size exists, and
   its file ends at the device end. The directory lists no entries, because
   ezio-fuse does not know which offsets a client uses.
 - **Read-write (restore).** The directory starts empty, as a download
@@ -35,9 +39,30 @@ The directory depends on the mode:
 
 | Name | Offset | Read-only size | Read-write size |
 | --- | --- | --- | --- |
-| `0000000000000000` | `0x0` | device size | 0 after create |
-| `0000000000020000` | `0x20000` | device size - `0x20000` | 0 after create |
+| `0000000000000000` | `0x0` | served size | 0 after create |
+| `0000000000020000` | `0x20000` | served size - `0x20000` | 0 after create |
 | `20000` | `0x20000` | the same file as above | the same file as above |
+
+### Serve part of a disk
+
+Use `--offset` to serve a whole disk from the start of a partition. A
+partition starts at a sector, and `/sys/class/block/sda1/start` gives that
+sector in units of 512 bytes. For a partition that starts at sector 2048:
+
+```sh
+sudo ezio-fuse --device /dev/sda --offset $((2048 * 512)) --rw /mnt/ezio
+```
+
+`--offset` takes a decimal number such as `1048576`, or a hex number with
+`0x` such as `0x100000`. Any byte value is allowed. A number without `0x`
+must be decimal: `AABBCC` and `0100000` are refused, because a copied file
+name is hex. An offset at or above the device size fails before the mount.
+
+- Only the start is set, not the end. A file can reach the end of the whole
+  disk, so a client can write past the end of the partition into the next
+  one. Use the partition device, such as `/dev/sda1`, when it exists.
+- `--rw` opens the whole disk with `O_EXCL`. This fails with `EBUSY` while
+  any partition of the disk is mounted.
 
 ## Requirements
 
@@ -212,7 +237,8 @@ Dangers:
 ## Command line
 
 ```text
-ezio-fuse --device PATH [--ro | --rw] [--allow-other] [--debug] MOUNTPOINT
+ezio-fuse --device PATH [--offset N] [--ro | --rw] [--allow-other]
+          [--debug] MOUNTPOINT
 ezio-fuse --version
 ezio-fuse --help
 ```
@@ -220,6 +246,7 @@ ezio-fuse --help
 | Option | Meaning |
 | --- | --- |
 | `-d`, `--device PATH` | Block device or regular file to serve. Required. |
+| `-o`, `--offset N` | Device byte where the served area starts: decimal, or hex with `0x`. Default 0. See [Serve part of a disk](#serve-part-of-a-disk). |
 | `-r`, `--ro`, `--read-only` | Read-only. This is the default. The device is opened read-only, and the daemon refuses each change. |
 | `-w`, `--rw`, `--read-write` | Allow writes. Only these names allow writes; `--rw=false` is read-only. |
 | `-a`, `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
@@ -231,7 +258,10 @@ The options come before `MOUNTPOINT`. Short options cannot be combined:
 write `-w -a`, not `-wa`. A read-only and a read-write name together are a
 usage error, with any value and in any order. The device size comes from
 `BLKGETSIZE64` for a block device and from `stat` for a regular file. Other
-file types and a size of zero are rejected.
+file types and a size of zero are rejected. A wrong `--offset` number is a
+usage error; an offset at or above the device size exits with 1 before the
+mount. With a non-zero offset, the "mounted" log line shows the offset in
+hex and in decimal, and the served size.
 
 Ctrl-C (SIGINT), SIGTERM and SIGHUP unmount and sync cleanly, also when
 they arrive during the mount or during the final sync. If the mount is busy,
@@ -245,16 +275,16 @@ usage error, also a run without arguments, prints the error and
 
 ## Semantics
 
-"Size limit" is device size - offset: a file never reaches past the device
-end. A read-only mount does not use the kernel `ro` option, because a seeder
+"Size limit" is served size - offset from the name: a file never reaches
+past the device end. A read-only mount does not use the kernel `ro` option, because a seeder
 such as Transmission opens its files `O_RDWR` to set their size. The daemon
 refuses the changes instead, and the device is open read-only.
 
 | Operation | Read-only mount | Read-write mount |
 | --- | --- | --- |
-| lookup of a valid name below the device size | the file, size = size limit | the file if a client created it, else `ENOENT` |
+| lookup of a valid name below the served size | the file, size = size limit | the file if a client created it, else `ENOENT` |
 | lookup of a malformed name | `ENOENT` | `ENOENT` |
-| name at or above the device size, or above `0x7fffffffffffffff` | `ENXIO` | `ENXIO` |
+| name at or above the served size, or above `0x7fffffffffffffff` | `ENXIO` | `ENXIO` |
 | open `O_RDWR` or `O_WRONLY` | succeeds; each write gives `EROFS` | succeeds |
 | create of a valid name | opens the existing file; `EEXIST` with `O_EXCL` | new file with size 0; an existing file opens, `EEXIST` with `O_EXCL` |
 | create of a malformed name | `EROFS`, with a warning in the log | `EINVAL`, with a warning in the log |
@@ -276,7 +306,7 @@ refuses the changes instead, and the device is open read-only.
 | stat | mode 0444, constant times | mode 0666, constant times |
 | ioctl | not supported (`ENOTTY`); never reaches the device | the same |
 | SEEK_DATA, SEEK_HOLE | the file is all data | the same |
-| statfs | total, free and available all equal the device size; no read-only flag | the same |
+| statfs | total, free and available all equal the served size; no read-only flag | the same |
 | access | read for every user of the mount; write gives `EROFS`; never execute | read and write for every user of the mount; never execute |
 
 The kernel keeps attributes and the page cache for a long time, because
