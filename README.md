@@ -116,6 +116,17 @@ mkdir -p ~/ezio/sda1
 ezio-fuse --device /dev/sdb1 --rw ~/ezio/sda1
 ```
 
+Ubuntu confines `fusermount3` with the AppArmor profile
+`/etc/apparmor.d/fusermount3`: a user mount point must be `/mnt` or a
+directory below `$HOME`, `/mnt`, `/media`, `/run/user/UID` or `/tmp`, else
+the mount fails with "Permission denied". `~/ezio/sda1` above is below
+`$HOME`.
+
+Without `--allow-other`, FUSE denies every other user access to the mount,
+root too. So `sudo mountpoint -q` fails although the mount works. Check with
+`findmnt MOUNTPOINT`, which reads the mount table, or run `mountpoint` as
+the user that started ezio-fuse.
+
 The ACL is lost when the kernel or udev creates the device node again, for
 example after a reboot or a new partition table. To keep it, add a udev rule,
 for example in `/etc/udev/rules.d/99-ezio-fuse.rules`:
@@ -233,7 +244,7 @@ Dangers:
   empty mount point owned by root with mode 0555, and check with
   `mountpoint -q` before the client starts. Without root this does not
   work, because `fusermount3` needs write access to the mount point; check
-  with `mountpoint -q` only.
+  with `findmnt`, or with `mountpoint -q` as the same user.
 - `O_SYNC`, and the qBittorrent disk IO write modes "Write-through" and
   "Disable OS cache", sync the whole device after each write and are very
   slow. Keep the default write mode; ezio-fuse syncs at unmount.
