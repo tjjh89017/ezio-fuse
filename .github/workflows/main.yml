@@ -146,6 +146,8 @@ jobs:
           app-name: ${{ env.APP }}
           go-version: ${{ env.GO_VERSION }}
           cover: 'true'
+          # A second cache restore would unpack over the read-only module cache.
+          setup-go: 'false'
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.build-cover.outputs.binary-name }}
