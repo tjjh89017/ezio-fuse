@@ -28,7 +28,7 @@ COVERPROFILE ?= cover.out
 # The mounted tests need /dev/fuse; they skip without it, unless CI is set.
 .PHONY: test
 test:
-	go test -race -covermode=atomic -coverpkg=./... -coverprofile=${COVERPROFILE} ./...
+	go test -race -timeout 3m -covermode=atomic -coverpkg=./... -coverprofile=${COVERPROFILE} ./...
 
 .PHONY: cover
 cover: test

@@ -418,20 +418,13 @@ func TestMountedMmap(t *testing.T) {
 	if err := f.Truncate(size); err != nil {
 		t.Fatal(err)
 	}
-	mem, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		t.Fatalf("mmap: %v", err)
-	}
-	if !bytes.Equal(mem, m.data[off:off+size]) {
+	payload := bytes.Repeat([]byte{0xa5, 0x5a}, size/2)
+	result := m.mapAndWrite(t, "5000", size, payload, true)
+	if !bytes.Equal(result.before, m.data[off:off+size]) {
 		t.Error("mapping does not show the device data")
 	}
-	payload := bytes.Repeat([]byte{0xa5, 0x5a}, size/2)
-	copy(mem, payload)
-	if err := unix.Msync(mem, unix.MS_SYNC); err != nil {
-		t.Fatalf("msync: %v", err)
-	}
-	if err := unix.Munmap(mem); err != nil {
-		t.Fatalf("munmap: %v", err)
+	if result.msyncErr != "" || result.closeErr != "" {
+		t.Fatalf("msync: %q, close: %q, want success", result.msyncErr, result.closeErr)
 	}
 	if err := f.Sync(); err != nil {
 		t.Fatalf("fsync: %v", err)
@@ -447,23 +440,11 @@ func TestMountedMmapClose(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x7000
 	const size = 6000
-	f := m.open(t, "7000", os.O_CREATE|os.O_RDWR, 0o644)
-	if err := f.Truncate(size); err != nil {
-		t.Fatal(err)
-	}
-	mem, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		t.Fatalf("mmap: %v", err)
-	}
-	// A mapping that is still alive also keeps the mount busy.
-	t.Cleanup(func() { _ = unix.Munmap(mem) })
+	m.create(t, "7000", size)
 	payload := bytes.Repeat([]byte{0x3c}, size)
-	copy(mem, payload)
-	if err := unix.Munmap(mem); err != nil {
-		t.Fatalf("munmap: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close: %v", err)
+	// The child writes through the mapping, unmaps and closes without msync.
+	if result := m.mapAndWrite(t, "7000", size, payload, false); result.closeErr != "" {
+		t.Fatalf("close: %s", result.closeErr)
 	}
 	want := bytes.Clone(m.data)
 	copy(want[off:], payload)
@@ -604,21 +585,8 @@ func TestMountedReadOnly(t *testing.T) {
 		t.Errorf("read after a failed write shows other data: %v", err)
 	}
 
-	mapped, err := os.OpenFile(m.path("5000"), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = mapped.Close() }()
-	mem, err := unix.Mmap(int(mapped.Fd()), 0, 8192, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		t.Fatalf("mmap: %v", err)
-	}
-	copy(mem, bytes.Repeat([]byte{0x77}, 8192))
-	if err := unix.Msync(mem, unix.MS_SYNC); err == nil {
+	if result := m.mapAndWrite(t, "5000", 8192, bytes.Repeat([]byte{0x77}, 8192), true); result.msyncErr == "" {
 		t.Error("msync of a shared write on a read-only mount succeeded")
-	}
-	if err := unix.Munmap(mem); err != nil {
-		t.Fatalf("munmap: %v", err)
 	}
 
 	m.checkBacking(t, m.data)
