@@ -64,6 +64,18 @@ func (m *mounted) path(name string) string {
 	return filepath.Join(m.dir, name)
 }
 
+// open opens name in the mount and closes it when the test ends. An open
+// handle after t.Fatal would make the unmount fail with EBUSY.
+func (m *mounted) open(t *testing.T, name string, flag int, perm os.FileMode) *os.File {
+	t.Helper()
+	f, err := os.OpenFile(m.path(name), flag, perm)
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
 // create creates the file name on a read-write mount and sets its size.
 func (m *mounted) create(t *testing.T, name string, size int64) {
 	t.Helper()
@@ -232,10 +244,7 @@ func TestMountedOTrunc(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x1000
 	m.create(t, "1000", sizeLimit(off))
-	f, err := os.OpenFile(m.path("1000"), os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := m.open(t, "1000", os.O_WRONLY|os.O_TRUNC, 0)
 	info, err := f.Stat()
 	if err != nil || info.Size() != 0 {
 		t.Fatalf("size after O_TRUNC = %v, %v, want 0", info.Size(), err)
@@ -432,10 +441,7 @@ func TestMountedMmapClose(t *testing.T) {
 	m := mount(t, false)
 	const off = 0x7000
 	const size = 6000
-	f, err := os.OpenFile(m.path("7000"), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := m.open(t, "7000", os.O_CREATE|os.O_RDWR, 0o644)
 	if err := f.Truncate(size); err != nil {
 		t.Fatal(err)
 	}
@@ -443,6 +449,8 @@ func TestMountedMmapClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mmap: %v", err)
 	}
+	// A mapping that is still alive also keeps the mount busy.
+	t.Cleanup(func() { _ = unix.Munmap(mem) })
 	payload := bytes.Repeat([]byte{0x3c}, size)
 	copy(mem, payload)
 	if err := unix.Munmap(mem); err != nil {
@@ -800,10 +808,7 @@ func TestMountedUnlinkAndCreate(t *testing.T) {
 	fresh := bytes.Repeat([]byte{0x22}, 6000)
 	for _, spellings := range [][2]string{{"5000", "5000"}, {"0005000", "5000"}} {
 		created, again := spellings[0], spellings[1]
-		f, err := os.OpenFile(m.path(created), os.O_CREATE|os.O_RDWR, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
+		f := m.open(t, created, os.O_CREATE|os.O_RDWR, 0o644)
 		if _, err := f.WriteAt(old, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -811,11 +816,11 @@ func TestMountedUnlinkAndCreate(t *testing.T) {
 		if _, err := f.ReadAt(make([]byte, len(old)), 0); err != nil {
 			t.Fatal(err)
 		}
-		inode := stat(t, m.path("5")).Ino
+		inode := stat(t, m.path("00005000")).Ino
 		if err := syscall.Unlink(m.path("05000")); err != nil {
 			t.Fatalf("unlink: %v", err)
 		}
-		for _, name := range []string{created, again, "5"} {
+		for _, name := range []string{created, again, "00005000"} {
 			var st syscall.Stat_t
 			if err := syscall.Stat(m.path(name), &st); !errors.Is(err, syscall.ENOENT) {
 				t.Errorf("stat %s after unlink = %v, want ENOENT", name, err)
