@@ -23,10 +23,22 @@ clean:
 	go clean
 	rm -f ${APP}
 
+COVERPROFILE ?= cover.out
+
 # The mounted tests need /dev/fuse; they skip without it, unless CI is set.
 .PHONY: test
 test:
-	go test -race -cover ./...
+	go test -race -covermode=atomic -coverpkg=./... -coverprofile=${COVERPROFILE} ./...
+
+.PHONY: cover
+cover: test
+	go tool cover -func=${COVERPROFILE}
+
+# A binary that writes coverage data to $$GOCOVERDIR at a normal exit, for
+# the end-to-end tests. Releases use the plain build.
+.PHONY: build-cover
+build-cover:
+	CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} go build -cover -covermode=atomic -coverpkg=./... ${GO_FLAGS} -v -o ${APP} ./cmd/ezio-fuse
 
 .PHONY: fmt
 fmt:

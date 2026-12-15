@@ -5,6 +5,9 @@ inputs:
   go-version:
     description: 'Go version for setup-go'
     required: true
+  arch:
+    description: 'Architecture of the runner, for the artifact name'
+    required: true
 
 runs:
   using: 'composite'
@@ -38,6 +41,15 @@ runs:
         sudo env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
           "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
           "GOMODCACHE=$(go env GOMODCACHE)" make test
+
+    - name: Upload the coverage profile
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: cover-unit-${{ inputs.arch }}
+        path: cover.out
+        retention-days: 7
+        if-no-files-found: warn
 
     # go under sudo leaves root-owned files in the build cache and the
     # workspace; give them back so that the cache save and cleanup work.

@@ -18,6 +18,10 @@ inputs:
     description: 'Release tag: appended to the binary name and required as the stamped version'
     required: false
     default: ''
+  cover:
+    description: 'true: a binary with coverage counters for the e2e tests, never released'
+    required: false
+    default: 'false'
 
 outputs:
   binary-name:
@@ -41,10 +45,14 @@ runs:
         TARGET_OS: ${{ inputs.os }}
         TARGET_ARCH: ${{ inputs.arch }}
         TAG: ${{ inputs.tag }}
+        COVER: ${{ inputs.cover }}
       run: |
         BINARY_NAME="${APP_NAME}-${TARGET_OS}-${TARGET_ARCH}"
         if [ -n "$TAG" ]; then
           BINARY_NAME="${BINARY_NAME}-${TAG}"
+        fi
+        if [ "$COVER" = true ]; then
+          BINARY_NAME="${BINARY_NAME}-cover"
         fi
         echo "binary-name=$BINARY_NAME" >> "$GITHUB_OUTPUT"
 
@@ -59,9 +67,12 @@ runs:
         GOOS: ${{ inputs.os }}
         GOARCH: ${{ inputs.arch }}
         BINARY_NAME: ${{ steps.build-info.outputs.binary-name }}
+        COVER: ${{ inputs.cover }}
       run: |
         set -euo pipefail
-        make build APP="$BINARY_NAME"
+        target=build
+        [ "$COVER" = true ] && target=build-cover
+        make "$target" APP="$BINARY_NAME"
         ls -l "$BINARY_NAME"
         info=$(file "$BINARY_NAME")
         echo "$info"
@@ -76,11 +87,15 @@ runs:
       env:
         BINARY_NAME: ${{ steps.build-info.outputs.binary-name }}
         TAG: ${{ inputs.tag }}
+        COVER: ${{ inputs.cover }}
       run: |
         set -euo pipefail
         line=$(go version -m "$BINARY_NAME" | awk '$1 == "mod"')
         echo "$line"
         version=$(echo "$line" | awk '{print $3}')
+        if [ "$COVER" = true ]; then
+          go version -m "$BINARY_NAME" | grep -E 'cover|-trimpath' || true
+        fi
         if [ -n "$TAG" ]; then
           [ "$version" = "$TAG" ] || { echo "stamped version $version is not the tag $TAG"; exit 1; }
         else

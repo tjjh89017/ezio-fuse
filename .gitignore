@@ -42,3 +42,4 @@ __pycache__/
 .powerloop/
 .plan
 /tmp/
+/cover.out

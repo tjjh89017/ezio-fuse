@@ -24,6 +24,10 @@ inputs:
     description: 'transfer: --file-allocation of an aria2 leecher'
     required: false
     default: 'prealloc'
+  binary:
+    description: 'cover (coverage counters, data to GOCOVERDIR) or release (the plain artifact)'
+    required: false
+    default: 'cover'
   logs-name:
     description: 'Name of the log artifact'
     required: true
@@ -43,7 +47,7 @@ runs:
     - name: Download ezio-fuse
       uses: actions/download-artifact@v8
       with:
-        name: ezio-fuse-linux-${{ inputs.arch }}
+        name: ezio-fuse-linux-${{ inputs.arch }}${{ inputs.binary == 'cover' && '-cover' || '' }}
         path: ${{ runner.temp }}/dist
 
     - name: Install packages
@@ -130,19 +134,24 @@ runs:
       shell: bash
       env:
         SUITE: ${{ inputs.suite }}
-        ARCH: ${{ inputs.arch }}
         SEEDER: ${{ inputs.seeder }}
         LEECHER: ${{ inputs.leecher }}
         BLOCK_SIZE: ${{ inputs.block-size }}
         ARIA2_ALLOC: ${{ inputs.aria2-alloc }}
       run: |
         set -euo pipefail
-        bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
+        bin=$(find "$RUNNER_TEMP/dist" -name 'ezio-fuse-linux-*' -type f | head -n 1)
         chmod +x "$bin"
+        echo "binary under test: ${bin##*/}"
+        # Each daemon writes its counters here at a normal exit. Daemons of
+        # other users write too, and they cannot enter the home of runner.
+        covdir=/tmp/ezio-fuse-covdata
+        mkdir -p "$covdir"
+        chmod 1777 "$covdir"
         # sudo-rs of the runner ignores -E, so env passes each value.
         vars=("PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/e2e-logs"
           "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
-          "BLOCK_SIZE=$BLOCK_SIZE" "ARIA2_ALLOC=$ARIA2_ALLOC")
+          "BLOCK_SIZE=$BLOCK_SIZE" "ARIA2_ALLOC=$ARIA2_ALLOC" "GOCOVERDIR=$covdir")
         case "$SUITE" in
           cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
           fileops)
@@ -166,6 +175,15 @@ runs:
         else
           echo "No summary: the test stopped before it wrote a log." >> "$GITHUB_STEP_SUMMARY"
         fi
+
+    - name: Upload coverage data
+      if: always() && inputs.binary == 'cover'
+      uses: actions/upload-artifact@v7
+      with:
+        name: covdata-${{ inputs.logs-name }}
+        path: /tmp/ezio-fuse-covdata
+        retention-days: 7
+        if-no-files-found: warn
 
     - name: Upload logs
       if: always()

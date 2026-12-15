@@ -50,6 +50,7 @@ jobs:
       - uses: ./.github/actions/test
         with:
           go-version: ${{ env.GO_VERSION }}
+          arch: ${{ matrix.arch }}
 
   # One stable check the ruleset can require for every test cell.
   test-required:
@@ -93,6 +94,21 @@ jobs:
         with:
           name: ${{ steps.build.outputs.binary-name }}
           path: ${{ steps.build.outputs.binary-name }}
+          if-no-files-found: error
+      # A second binary with coverage counters for the e2e jobs only.
+      - name: Build with coverage
+        id: build-cover
+        uses: ./.github/actions/build
+        with:
+          os: linux
+          arch: ${{ matrix.arch }}
+          app-name: ${{ env.APP }}
+          go-version: ${{ env.GO_VERSION }}
+          cover: 'true'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build-cover.outputs.binary-name }}
+          path: ${{ steps.build-cover.outputs.binary-name }}
           if-no-files-found: error
 
   # One stable check for the whole build matrix, so that the ruleset
@@ -172,7 +188,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
+          # The plain release binary, the artifact that users get.
+          - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 4096, binary: release }
           - { arch: amd64, seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
           - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 4096 }
           - { arch: amd64, seeder: transmission, leecher: transmission, block-size: 1024 }
@@ -204,6 +221,7 @@ jobs:
           leecher: ${{ matrix.leecher }}
           block-size: ${{ matrix.block-size }}
           aria2-alloc: ${{ matrix.aria2-alloc || 'prealloc' }}
+          binary: ${{ matrix.binary || 'cover' }}
           logs-name: e2e-logs-${{ matrix.arch }}-${{ matrix.seeder }}-${{ matrix.leecher }}-${{ matrix.block-size }}${{ matrix.aria2-alloc && format('-{0}', matrix.aria2-alloc) || '' }}
 
   # One stable check the ruleset can require for every e2e cell.
@@ -230,3 +248,82 @@ jobs:
           [ "$CLI" = "success" ]
           [ "$FILEOPS" = "success" ]
           [ "$TRANSFER" = "success" ]
+
+  # Statement coverage of the unit tests, the e2e jobs and both together.
+  # It reports what exists, also when a job failed.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - test
+      - e2e-cli
+      - e2e-fileops
+      - e2e-transfer
+    if: always()
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cover-unit-*
+          path: cover-unit
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: covdata-*
+          path: covdata
+      - name: Merge and report
+        env:
+          TEST: ${{ needs.test.result }}
+          CLI: ${{ needs.e2e-cli.result }}
+          FILEOPS: ${{ needs.e2e-fileops.result }}
+          TRANSFER: ${{ needs.e2e-transfer.result }}
+        run: |
+          set -euo pipefail
+          echo "kernel $(uname -r), page size $(getconf PAGESIZE)"
+          {
+            echo "Job results: test $TEST, e2e-cli $CLI, e2e-fileops $FILEOPS, e2e-transfer $TRANSFER."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p report
+          dirs=()
+          for d in covdata/*/; do
+            if compgen -G "$d/covmeta.*" > /dev/null; then
+              dirs+=("${d%/}")
+            else
+              echo "no coverage data in ${d%/}" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          e2e=()
+          if [ "${#dirs[@]}" -gt 0 ]; then
+            mkdir -p report/e2e-covdata
+            go tool covdata merge -i="$(IFS=,; echo "${dirs[*]}")" -o report/e2e-covdata
+            go tool covdata textfmt -i=report/e2e-covdata -o report/e2e.out
+            e2e=(report/e2e.out)
+          fi
+          echo "e2e coverage data from ${#dirs[@]} job(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          mapfile -t unit < <(find cover-unit -name cover.out)
+          [ "${#unit[@]}" -gt 0 ] || echo "no unit test profile" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/merge-cover.py "$(go list -m)" report/merged.out "$GITHUB_STEP_SUMMARY" \
+            --unit "${unit[@]}" --e2e "${e2e[@]}"
+          go tool cover -func=report/merged.out > report/func.txt
+          go tool cover -html=report/merged.out -o report/coverage.html
+          {
+            echo "### Functions below 100 % (combined)"
+            echo
+            echo '```'
+            grep -v '100.0%$' report/func.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-report
+          path: report
+          retention-days: 14
+          if-no-files-found: warn
