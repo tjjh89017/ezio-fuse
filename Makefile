@@ -30,6 +30,18 @@ COVERPROFILE ?= cover.out
 test:
 	go test -race -timeout 3m -covermode=atomic -coverpkg=./... -coverprofile=${COVERPROFILE} ./...
 
+# GOGC=1 runs a stop-the-world collection very often, and GOMAXPROCS=1 and 2
+# leave no spare P, so a test thread that blocks while it holds its P hangs
+# the test. Five runs make such a hang likely; a hang fails at the timeout.
+DEADLOCK_COUNT ?= 5
+DEADLOCK_TIMEOUT ?= 5m
+
+# No coverage profile, so that cover.out of make test stays.
+.PHONY: test-deadlock
+test-deadlock:
+	GOGC=1 GOMAXPROCS=1 go test -race -count=${DEADLOCK_COUNT} -timeout ${DEADLOCK_TIMEOUT} ./internal/filesystem
+	GOGC=1 GOMAXPROCS=2 go test -race -count=${DEADLOCK_COUNT} -timeout ${DEADLOCK_TIMEOUT} ./internal/filesystem
+
 .PHONY: cover
 cover: test
 	go tool cover -func=${COVERPROFILE}

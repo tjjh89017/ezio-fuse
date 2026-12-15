@@ -7,6 +7,7 @@ linters:
     - copyloopvar
     - dupl
     - errcheck
+    - forbidigo
     - goconst
     - gocyclo
     - govet
@@ -21,6 +22,20 @@ linters:
     - unparam
     - unused
   settings:
+    forbidigo:
+      # Match by import path, so that an import alias does not avoid a rule.
+      analyze-types: true
+      # This list replaces the default rules (fmt.Print and println).
+      forbid:
+        - pattern: ^unix\.Mmap(Ptr)?$
+          pkg: ^golang\.org/x/sys/unix$
+          msg: &mmap-reason >-
+            a page fault on a mapping of the own FUSE mount blocks a thread
+            that the Go scheduler cannot stop, which can deadlock the process;
+            map files of the mount only in a child process (mapped_test.go)
+        - pattern: ^syscall\.Mmap$
+          pkg: ^syscall$
+          msg: *mmap-reason
     goconst:
       # Test tables repeat literal names on purpose.
       ignore-tests: true
@@ -35,6 +50,11 @@ linters:
           - dupl
           - lll
         path: _test\.go
+      # The child process of the mmap tests is the one place that maps a
+      # file of the mount.
+      - linters:
+          - forbidigo
+        path: internal/filesystem/mapped_test\.go
 formatters:
   enable:
     - gofmt
