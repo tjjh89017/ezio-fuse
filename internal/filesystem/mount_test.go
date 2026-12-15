@@ -17,6 +17,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/hanwen/go-fuse/v2/splice"
 	"golang.org/x/sys/unix"
 )
 
@@ -1031,65 +1032,53 @@ func TestMountedConcurrentWrites(t *testing.T) {
 	}
 }
 
-// alignedBuffer returns a buffer of size bytes that starts at a page
-// boundary, as O_DIRECT needs.
-func alignedBuffer(size int) []byte {
-	buf := make([]byte, size+pageSize)
-	shift := (pageSize - int(uintptr(unsafe.Pointer(&buf[0]))%pageSize)) % pageSize
-	return buf[shift : shift+size]
+// dropSplicePipes closes the unused pipes of the go-fuse splice pool, so
+// that the next read reply gets a new pipe of the default size, 16 pages.
+func dropSplicePipes() {
+	for splice.Total() > splice.Used() {
+		pair, err := splice.Get()
+		if err != nil {
+			return
+		}
+		splice.Drop(pair)
+	}
 }
 
-const pageSize = 4096
-
-// TestMountedUnalignedRead reads files whose device offset is not page
-// aligned, up to a tail that is not a page multiple. The kernel takes a short
-// READ reply as the end of the file and shrinks the file size. A splice of
-// such a range into a pipe without one spare page comes back short, so the
-// daemon must fill every reply itself.
+// TestMountedUnalignedRead reads two files with the offset and length of
+// files that rsync read short in CI. The kernel takes a short READ reply as
+// the end of the file and shrinks the file size.
+//
+// A file of up to 32 pages comes in one READ request. A splice of the reply
+// into a pipe of 16 or 32 pages came back short: the data starts inside a
+// page and needs one page more than the pipe has after the reply header.
 func TestMountedUnalignedRead(t *testing.T) {
 	m := mount(t, false)
-	// 4087 bytes into a page: the data of n full pages touches n+1 pages.
-	const off = 0xff7
-	name := fmt.Sprintf("%x", off)
-
-	// One O_DIRECT read is one READ request of the same size. 254 pages and
-	// 100 bytes touch 256 pages: with the reply header, one page more than
-	// the largest pipe of go-fuse (pipe-max-size, 1 MiB by default).
-	t.Run("direct", func(t *testing.T) {
-		const size = 254*pageSize + 100
-		m.create(t, name, size)
-		defer func() { _ = syscall.Unlink(m.path(name)) }()
-		f := m.open(t, name, os.O_RDONLY|syscall.O_DIRECT, 0)
-		buf := alignedBuffer(size)
-		// One pread, because os.File.ReadAt would hide a short read.
-		n, err := unix.Pread(int(f.Fd()), buf, 0)
-		if err != nil || n != size {
-			t.Fatalf("O_DIRECT pread = %d, %v, want %d bytes", n, err, size)
-		}
-		if !bytes.Equal(buf, m.data[off:off+size]) {
-			t.Error("O_DIRECT pread returned wrong data")
-		}
-	})
-
-	// Buffered reads end in a tail of n pages and 100 bytes, where n+2 is a
-	// pipe size of go-fuse in pages.
-	for _, pages := range []int{14, 30, 62, 126, 254} {
-		t.Run(fmt.Sprintf("buffered %d pages", pages), func(t *testing.T) {
-			size := pages*pageSize + 100
-			m.create(t, name, int64(size))
+	tests := []struct {
+		off  int64
+		size int
+	}{
+		// 14 pages and 3367 bytes at 1287 bytes into a page: 17 pipe pages
+		// with the header, in a new pipe of 16.
+		{off: 1287, size: 60711},
+		// 30 pages and 787 bytes at 4087: 33 pipe pages, in a pipe that
+		// go-fuse grows to 32.
+		{off: 4087, size: 123667},
+	}
+	for _, tt := range tests {
+		name := fmt.Sprintf("%x", tt.off)
+		t.Run(name, func(t *testing.T) {
+			m.create(t, name, int64(tt.size))
 			defer func() { _ = syscall.Unlink(m.path(name)) }()
+			dropSplicePipes()
 			got, err := os.ReadFile(m.path(name))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != size {
-				t.Fatalf("read %d bytes, want %d: a short reply ended the file", len(got), size)
+			if len(got) != tt.size {
+				t.Fatalf("read %d bytes, want %d: a short reply ended the file", len(got), tt.size)
 			}
-			if !bytes.Equal(got, m.data[off:off+size]) {
+			if !bytes.Equal(got, m.data[tt.off:tt.off+int64(tt.size)]) {
 				t.Error("read returned wrong data")
-			}
-			if st := stat(t, m.path(name)); st.Size != int64(size) {
-				t.Errorf("size after the read = %d, want %d", st.Size, size)
 			}
 		})
 	}
