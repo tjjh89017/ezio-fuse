@@ -31,27 +31,6 @@ MIB=$((1024 * 1024))
 FC=$E2E_DIR/filecheck.py
 M=$WORK_DIR/mnt
 
-# make_set NAME SIZE SEED: source image, extent list, a directory of
-# extent files and the expected device content.
-make_set() {
-	local n=$1 size=$2 seed=$3 d=$WORK_DIR/$1
-	mkdir -p "$d/src"
-	python3 "$FC" plan "$seed" "$size" "$d/extents.txt" "$d/zeros.txt"
-	gen "$seed" "$size" "$d/src.img"
-	python3 "$FC" zero "$d/src.img" "$d/zeros.txt"
-	gen "$((seed + 1))" "$size" "$d/before.img"
-	cp "$d/before.img" "$d/expect.img"
-	while read -r off len _; do
-		dev_get "$d/src.img" "$off" "$len" > "$d/src/$(hx "$off")"
-		ref_put "$d/expect.img" "$off" "$d/src/$(hx "$off")"
-	done < "$d/extents.txt"
-	# Every extent may meet the sparse logic of rsync.
-	sed 's/ [a-z-]*$/ cp-sparse/' "$d/extents.txt" > "$d/extents-sparse.txt"
-	cp "$d/before.img" "$d/dev.img"
-	new_loop "DEVS[$n]" "$d/dev.img"
-	log "set $n: $(wc -l < "$d/extents.txt") extent files, device $size bytes"
-}
-
 declare -A DEVS=()
 make_set big $((64 * MIB)) "$SEED"
 make_set small $((4 * MIB)) "$((SEED + 7))"

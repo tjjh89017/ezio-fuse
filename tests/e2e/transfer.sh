@@ -18,6 +18,7 @@
 #                source must have extents and gaps that do not fill a 4 KiB page
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
+#   FILL_SEED    seed of the files of the source (default random)
 #   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
 #                disk_write_mode of a libtorrent leecher (default: library),
 #                part-files: a Transmission or qBittorrent leecher with
@@ -156,7 +157,7 @@ mkfs.ext4 -F -q -b "$BLOCK_SIZE" -L e2e-src -E lazy_itable_init=0,lazy_journal_i
 mkdir -p "$WORK_DIR/srcmnt"
 mount "$SRC_DEV" "$WORK_DIR/srcmnt"
 MOUNTS+=("$WORK_DIR/srcmnt")
-python3 "$E2E_DIR/fill.py" "$WORK_DIR/srcmnt" 300 150 3000 | tee "$LOG_DIR/fill.txt"
+python3 "$E2E_DIR/fill.py" "$WORK_DIR/srcmnt" 300 150 3000 ${FILL_SEED:+"$FILL_SEED"} | tee "$LOG_DIR/fill.txt"
 # Allocated ranges that are all zero: a client that skips zero blocks
 # leaves the random target data there, and the compare finds it.
 dd if=/dev/zero of="$WORK_DIR/srcmnt/zeros.bin" bs=1M count=32 conv=fsync status=none
