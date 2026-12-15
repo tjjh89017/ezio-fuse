@@ -85,6 +85,12 @@ without it, and fail instead when `CI` is set.
   (`feat:`, `fix:`, `test:`, `docs:`, `ci:`, `chore:`).
 - No AI attribution in commits, pull requests or code.
 - Rebase only; no merge commits.
+- `main` is protected: no direct push and no force push. Each change goes
+  through a pull request, which is merged by rebase only.
+- The required checks are the CI jobs Lint, Test, Deadlock test, Build and
+  E2E. Their names are part of the ruleset; a rename needs a ruleset change.
+- The author of a change does not merge it without the approval of the
+  maintainer.
 - Never `git add -A` or `git add .`; add explicit paths.
 - Reference issues with `Refs #N`, not `Closes #N`.
 - Python: packages come from apt (for example python3-libtorrent). If apt
