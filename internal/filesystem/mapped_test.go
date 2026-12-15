@@ -3,142 +3,226 @@
 package filesystem
 
 import (
-	"bytes"
-	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// A page fault on a mapping of the mount waits for the FUSE server, but it is
-// no system call, so the thread keeps its P. A garbage collection that stops
-// the world then waits for that thread, and the server cannot answer: the
-// process hangs. So only a child process touches mapped memory of the mount.
+// The test process serves its own mounts, so two things can hang it:
+//   - A page fault on a mapping of the mount waits for the FUSE server, but it
+//     is no system call, so the thread keeps its P.
+//   - fork and exec: the thread waits for the exec of the child with its P,
+//     and the exec closes each inherited file of the mount, which sends FLUSH.
+//
+// With GOMAXPROCS=1, or when the garbage collector stops the world, the
+// server cannot answer. So a mapper child process, started before the mount,
+// touches mapped memory, and no process starts while a file of a mount is open.
 const (
-	mappedChildEnv = "EZIO_FUSE_TEST_MAPPED_CHILD"
-	mappedPathEnv  = "EZIO_FUSE_TEST_MAPPED_PATH"
-	mappedSizeEnv  = "EZIO_FUSE_TEST_MAPPED_SIZE"
-	mappedMsyncEnv = "EZIO_FUSE_TEST_MAPPED_MSYNC"
-	mappedTimeout  = 30 * time.Second
-	// exitReported means msync or close failed; stderr has the errors.
-	exitReported     = 3
-	exitChildFailure = 1
+	mapperChildEnv = "EZIO_FUSE_TEST_MAPPER_CHILD"
+	mapperTimeout  = 30 * time.Second
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv(mappedChildEnv) != "" {
-		os.Exit(runMappedChild())
+	if os.Getenv(mapperChildEnv) != "" {
+		os.Exit(runMapper())
 	}
 	os.Exit(m.Run())
 }
 
-// runMappedChild maps the file shared and read-write, writes the mapped
-// bytes to stdout, copies stdin into the mapping, runs msync if asked, then
-// unmaps and closes the file. A failed msync or close is written to stderr
-// as "msync: ..." or "close: ...", and exits with exitReported.
-func runMappedChild() int {
-	fail := func(format string, args ...any) int {
-		_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
-		return exitChildFailure
+// mapRequest asks the mapper to map Size bytes of Path shared and
+// read-write, copy Payload into the mapping, run msync if Msync is set, then
+// unmap and close the file.
+type mapRequest struct {
+	Path    string
+	Size    int
+	Payload []byte
+	Msync   bool
+}
+
+// mapReply is the answer of the mapper. Error is a failure that ends the
+// request early; Msync and Close are the msync and close errors.
+type mapReply struct {
+	// Before is the mapped content before the payload was copied in.
+	Before []byte
+	Msync  string
+	Close  string
+	Error  string
+}
+
+// runMapper answers one mapRequest from stdin after the other, until stdin
+// ends.
+func runMapper() int {
+	decoder := json.NewDecoder(os.Stdin)
+	encoder := json.NewEncoder(os.Stdout)
+	for {
+		var request mapRequest
+		if err := decoder.Decode(&request); err == io.EOF {
+			return 0
+		} else if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "mapper: read request: %v\n", err)
+			return 1
+		}
+		if err := encoder.Encode(mapFile(request)); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "mapper: write reply: %v\n", err)
+			return 1
+		}
 	}
-	path := os.Getenv(mappedPathEnv)
-	size, err := strconv.Atoi(os.Getenv(mappedSizeEnv))
+}
+
+func mapFile(request mapRequest) mapReply {
+	f, err := os.OpenFile(request.Path, os.O_RDWR, 0)
 	if err != nil {
-		return fail("size: %v", err)
+		return mapReply{Error: fmt.Sprintf("open: %v", err)}
 	}
-	payload, err := io.ReadAll(os.Stdin)
+	mem, err := unix.Mmap(int(f.Fd()), 0, request.Size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
-		return fail("read payload: %v", err)
+		_ = f.Close()
+		return mapReply{Error: fmt.Sprintf("mmap: %v", err)}
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return fail("open: %v", err)
-	}
-	mem, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		return fail("mmap: %v", err)
-	}
-	if _, err := os.Stdout.Write(mem); err != nil {
-		return fail("write the mapped bytes: %v", err)
-	}
-	copy(mem, payload)
-	code := 0
-	if os.Getenv(mappedMsyncEnv) != "" {
+	reply := mapReply{Before: append([]byte(nil), mem...)}
+	copy(mem, request.Payload)
+	if request.Msync {
 		if err := unix.Msync(mem, unix.MS_SYNC); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "msync: %v\n", err)
-			code = exitReported
+			reply.Msync = err.Error()
 		}
 	}
 	if err := unix.Munmap(mem); err != nil {
-		return fail("munmap: %v", err)
+		reply.Error = fmt.Sprintf("munmap: %v", err)
 	}
 	// close sends FLUSH; the kernel writes the dirty pages back before it.
 	if err := f.Close(); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "close: %v\n", err)
-		code = exitReported
+		reply.Close = err.Error()
 	}
-	return code
+	return reply
 }
 
-// mapResult is what the child process reports.
-type mapResult struct {
-	// before is the mapped content before the payload was copied in.
-	before []byte
-	// msyncErr and closeErr are the error texts, or "" for success. msyncErr
-	// is also "" when msync did not run.
-	msyncErr string
-	closeErr string
+// mapper is a running mapper child process.
+type mapper struct {
+	stdin   io.WriteCloser
+	encoder *json.Encoder
+	replies <-chan mapReply
+	process *os.Process
+	stderr  *strings.Builder
 }
 
-// mapAndWrite runs runMappedChild on the mount file name in a child process.
-// A failure other than of msync or close fails the test.
-func (m *mounted) mapAndWrite(t *testing.T, name string, size int, payload []byte, msync bool) mapResult {
+// startMapper starts the mapper child. Call it before the mount of the test:
+// no process may start while the test process has a file of a mount open.
+func startMapper(t *testing.T) *mapper {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), mappedTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0])
-	cmd.Env = append(os.Environ(),
-		mappedChildEnv+"=1",
-		mappedPathEnv+"="+m.path(name),
-		mappedSizeEnv+"="+strconv.Itoa(size),
-	)
-	if msync {
-		cmd.Env = append(cmd.Env, mappedMsyncEnv+"=1")
+	if open := openMountFiles(t); len(open) > 0 {
+		t.Fatalf("a file of a mount is open, so a child process could hang the test: %v", open)
 	}
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		t.Fatalf("the mmap child process of %s did not end within %v: %s", name, mappedTimeout, stderr.String())
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), mapperChildEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	result := mapResult{before: stdout.Bytes()}
-	exitErr, isExit := errors.AsType[*exec.ExitError](err)
-	switch {
-	case err == nil:
-	case isExit && exitErr.ExitCode() == exitReported:
-		for line := range strings.Lines(stderr.String()) {
-			if text, ok := strings.CutPrefix(line, "msync: "); ok {
-				result.msyncErr = strings.TrimSpace(text)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := &strings.Builder{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the mapper: %v", err)
+	}
+	replies := make(chan mapReply)
+	go func() {
+		defer close(replies)
+		decoder := json.NewDecoder(stdout)
+		for {
+			var reply mapReply
+			if decoder.Decode(&reply) != nil {
+				return
 			}
-			if text, ok := strings.CutPrefix(line, "close: "); ok {
-				result.closeErr = strings.TrimSpace(text)
-			}
+			replies <- reply
 		}
-	default:
-		t.Fatalf("mmap child process of %s: %v: %s", name, err, stderr.String())
+	}()
+	m := &mapper{stdin: stdin, encoder: json.NewEncoder(stdin), replies: replies, process: cmd.Process, stderr: stderr}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("mapper exit: %v: %s", err, stderr.String())
+			}
+		case <-time.After(mapperTimeout):
+			_ = cmd.Process.Kill()
+			t.Errorf("the mapper did not exit within %v", mapperTimeout)
+		}
+	})
+	return m
+}
+
+// mapAndWrite sends request to the mapper and returns its reply. A failure
+// other than of msync or close fails the test.
+func (m *mapper) mapAndWrite(t *testing.T, request mapRequest) mapReply {
+	t.Helper()
+	if err := m.encoder.Encode(request); err != nil {
+		t.Fatalf("send to the mapper: %v", err)
 	}
-	if len(result.before) != size {
-		t.Fatalf("mmap child process of %s reported %d bytes, want %d", name, len(result.before), size)
+	select {
+	case reply, ok := <-m.replies:
+		if !ok {
+			t.Fatalf("the mapper ended: %s", m.stderr.String())
+		}
+		if reply.Error != "" {
+			t.Fatalf("mapper, %s: %s", request.Path, reply.Error)
+		}
+		if len(reply.Before) != request.Size {
+			t.Fatalf("mapper reported %d bytes of %s, want %d", len(reply.Before), request.Path, request.Size)
+		}
+		return reply
+	case <-time.After(mapperTimeout):
+		_ = m.process.Kill()
+		t.Fatalf("the mapper did not answer for %s within %v", request.Path, mapperTimeout)
+		return mapReply{}
 	}
-	return result
+}
+
+// activeMounts holds the directories of the mounts of this process.
+var activeMounts sync.Map
+
+// openMountFiles returns the open file descriptors and the working directory
+// of this process that point into a mount of this process. It reads only the
+// links in /proc/self, and never opens or stats their targets.
+func openMountFiles(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("list open files: %v", err)
+	}
+	links := make([]string, 0, 1+len(entries))
+	links = append(links, "/proc/self/cwd")
+	for _, entry := range entries {
+		links = append(links, filepath.Join("/proc/self/fd", entry.Name()))
+	}
+	var open []string
+	for _, link := range links {
+		target, err := os.Readlink(link)
+		if err != nil {
+			// The descriptor of the directory listing is closed by now.
+			continue
+		}
+		activeMounts.Range(func(key, _ any) bool {
+			dir := key.(string)
+			if target == dir || strings.HasPrefix(target, dir+"/") {
+				open = append(open, link+" -> "+target)
+			}
+			return true
+		})
+	}
+	return open
 }

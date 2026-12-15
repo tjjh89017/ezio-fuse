@@ -53,12 +53,27 @@ func mountAt(t *testing.T, readOnly bool, base int64) *mounted {
 	t.Helper()
 	requireFuse(t)
 	filesystem, backing, data := newTestFSAt(t, readOnly, base)
-	dir := t.TempDir()
+	// /proc/self/fd shows resolved paths.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	server, err := filesystem.Mount(dir)
 	if err != nil {
 		t.Fatalf("Mount() error = %v", err)
 	}
+	activeMounts.Store(dir, struct{}{})
 	t.Cleanup(func() {
+		defer activeMounts.Delete(dir)
+		// go-fuse can start fusermount3 to unmount. With a file of the mount
+		// open, that start can hang the process, so detach the mount instead.
+		if open := openMountFiles(t); len(open) > 0 {
+			t.Errorf("files of the mount are still open at unmount: %v", open)
+			if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil {
+				t.Errorf("detach the mount: %v", err)
+			}
+			return
+		}
 		if err := server.Unmount(); err != nil {
 			t.Errorf("Unmount() error = %v", err)
 		}
@@ -407,6 +422,7 @@ func TestMountedFallocate(t *testing.T) {
 // not a multiple of the page size. The bytes after the file end belong to
 // the next extent and must not change.
 func TestMountedMmap(t *testing.T) {
+	mapper := startMapper(t)
 	m := mount(t, false)
 	const off = 0x5000
 	const size = 5000
@@ -419,12 +435,12 @@ func TestMountedMmap(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := bytes.Repeat([]byte{0xa5, 0x5a}, size/2)
-	result := m.mapAndWrite(t, "5000", size, payload, true)
-	if !bytes.Equal(result.before, m.data[off:off+size]) {
+	reply := mapper.mapAndWrite(t, mapRequest{Path: m.path("5000"), Size: size, Payload: payload, Msync: true})
+	if !bytes.Equal(reply.Before, m.data[off:off+size]) {
 		t.Error("mapping does not show the device data")
 	}
-	if result.msyncErr != "" || result.closeErr != "" {
-		t.Fatalf("msync: %q, close: %q, want success", result.msyncErr, result.closeErr)
+	if reply.Msync != "" || reply.Close != "" {
+		t.Fatalf("msync: %q, close: %q, want success", reply.Msync, reply.Close)
 	}
 	if err := f.Sync(); err != nil {
 		t.Fatalf("fsync: %v", err)
@@ -437,14 +453,15 @@ func TestMountedMmap(t *testing.T) {
 // TestMountedMmapClose writes through a shared mapping and closes the file
 // without msync. The kernel writes the dirty pages back before FLUSH.
 func TestMountedMmapClose(t *testing.T) {
+	mapper := startMapper(t)
 	m := mount(t, false)
 	const off = 0x7000
 	const size = 6000
 	m.create(t, "7000", size)
 	payload := bytes.Repeat([]byte{0x3c}, size)
-	// The child writes through the mapping, unmaps and closes without msync.
-	if result := m.mapAndWrite(t, "7000", size, payload, false); result.closeErr != "" {
-		t.Fatalf("close: %s", result.closeErr)
+	// The mapper writes through the mapping, unmaps and closes without msync.
+	if reply := mapper.mapAndWrite(t, mapRequest{Path: m.path("7000"), Size: size, Payload: payload}); reply.Close != "" {
+		t.Fatalf("close: %s", reply.Close)
 	}
 	want := bytes.Clone(m.data)
 	copy(want[off:], payload)
@@ -495,6 +512,7 @@ func TestMountedDeviceEnd(t *testing.T) {
 // read-only mount: a seeder may open O_RDWR and set the file size, and every
 // other change gives EROFS without a byte reaching the device.
 func TestMountedReadOnly(t *testing.T) {
+	mapper := startMapper(t)
 	m := mount(t, true)
 	path := m.path("1000")
 	got, err := os.ReadFile(path)
@@ -585,7 +603,8 @@ func TestMountedReadOnly(t *testing.T) {
 		t.Errorf("read after a failed write shows other data: %v", err)
 	}
 
-	if result := m.mapAndWrite(t, "5000", 8192, bytes.Repeat([]byte{0x77}, 8192), true); result.msyncErr == "" {
+	request := mapRequest{Path: m.path("5000"), Size: 8192, Payload: bytes.Repeat([]byte{0x77}, 8192), Msync: true}
+	if reply := mapper.mapAndWrite(t, request); reply.Msync == "" {
 		t.Error("msync of a shared write on a read-only mount succeeded")
 	}
 
