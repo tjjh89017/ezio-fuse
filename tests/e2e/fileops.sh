@@ -8,8 +8,9 @@
 #
 # Environment (see also lib.sh):
 #   SEED            seed of all random data (default: random, printed)
-#   SPARSE_EXPECT   cp --sparse=always over zero blocks: written, kept or
-#                   detect (default kept: the old bytes stay on the device)
+#   SPARSE_EXPECT   cp --sparse=always and dd conv=sparse over zero blocks:
+#                   written, kept or detect (default kept: a skipped block
+#                   keeps the old disk data, the documented limit)
 #   SKIP_FIO=1      leave out the fio step (it says so in the log)
 set -euo pipefail
 
@@ -21,7 +22,7 @@ need_root
 need_cmd losetup cmp dd head tail od split sha256sum truncate fallocate stat cp xargs tee python3
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
 SEED=${SEED:-$RANDOM$RANDOM}
-SPARSE_EXPECT=${SPARSE_EXPECT:-detect}
+SPARSE_EXPECT=${SPARSE_EXPECT:-kept}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
 cp --version | head -n 1
@@ -41,7 +42,7 @@ cp "$WORK_DIR/dev1.img" "$WORK_DIR/ref1"
 gen "$((SEED + 1))" "$SIZE" "$WORK_DIR/dev2.img"
 cp "$WORK_DIR/dev2.img" "$WORK_DIR/ref2.before"
 new_loop DEV1 "$WORK_DIR/dev1.img"
-new_loop DEV2 "$WORK_DIR/dev2.img"
+new_loop DEV2 "$WORK_DIR/dev2.img" --sector-size 4096
 REF1=$WORK_DIR/ref1
 [[ $(blockdev --getsize64 "$DEV1") == "$SIZE" ]] || die "unexpected size of $DEV1"
 log "DEV1 $DEV1, DEV2 $DEV2, $SIZE bytes each"
@@ -88,42 +89,52 @@ if ((direct_ok)); then
 else
 	log "O_DIRECT reads are not supported by the mount"
 fi
+expect_fail "No such device or address" "cat at the device end" cat "$R/$(hx "$SIZE")"
+expect_fail "No such device or address" "head past the device end" head -c 1 "$R/$(hx $((SIZE + 4096)))"
+expect_fail "No such file or directory" "cat of a malformed name" cat "$R/zz"
+[[ -z $(ls -A "$R") ]] || die "ls of the read-only root is not empty"
+log "ok: ls -A of the read-only root is empty"
 
 # --- 2. Copy extents from the read-only mount to a read-write mount ------
+# The target device has 4096 byte logical sectors. Zero runs in the source
+# make the sparse tools seek, and a skipped block keeps the old disk data.
 log "=== 2. copy extents"
 start_fuse dst "$DEV2" "$W" --rw
-while read -r off len method; do
-	[[ $method == head ]] || continue
-	head -c "$len" "$R/$(hx "$off")" > "$W/$(hx "$off")"
-done < "$WORK_DIR/extents.txt"
-log "ok: head -c copies from the read-only mount"
-stop_fuse ro TERM
-# cp copies to the end of the source file, so a read-write mount of the
-# source bounds each name with truncate first. truncate changes no data.
-start_fuse src "$DEV1" "$R" --rw
+mkdir -p "$T/ext"
 xargs_names=()
 while read -r off len method; do
 	name=$(hx "$off")
-	[[ $method == head ]] && continue
-	truncate -s "$len" "$R/$name"
-	[[ $(stat -c %s "$R/$name") == "$len" ]] || die "truncate of the source $name"
+	# A name on the read-only mount reaches the device end; head bounds it.
+	head -c "$len" "$R/$name" > "$T/ext/$name"
 	case $method in
-	cp) cp "$R/$name" "$W/$name" ;;
-	cp-sparse) cp --sparse=always "$R/$name" "$W/$name" ;;
-	cp-reflink) cp --reflink=auto "$R/$name" "$W/$name" ;;
-	cp-p) cp -p "$R/$name" "$W/$name" ;;
+	head) head -c "$len" "$R/$name" > "$W/$name" ;;
+	cp) cp "$T/ext/$name" "$W/$name" ;;
+	cp-never) cp --sparse=never "$T/ext/$name" "$W/$name" ;;
+	cp-sparse) cp --sparse=always "$T/ext/$name" "$W/$name" ;;
+	cp-holesrc)
+		# Plain cp from a source file with holes.
+		cp --sparse=always "$T/ext/$name" "$T/ext/$name.holes"
+		cp "$T/ext/$name.holes" "$W/$name"
+		;;
+	dd-sparse) dd if="$T/ext/$name" of="$W/$name" bs=4096 conv=sparse status=none ;;
+	cp-reflink) cp --reflink=auto "$T/ext/$name" "$W/$name" ;;
+	cp-p) cp -p "$T/ext/$name" "$W/$name" ;;
 	xargs) xargs_names+=("$name") ;;
 	*) die "unknown method $method" ;;
 	esac
 done < "$WORK_DIR/extents.txt"
-printf '%s\n' "${xargs_names[@]}" | xargs -P 4 -I{} cp "$R/{}" "$W/{}"
+printf '%s\n' "${xargs_names[@]}" | xargs -P 4 -I{} cp "$T/ext/{}" "$W/{}"
 log "ok: ${#xargs_names[@]} copies in parallel with xargs -P 4"
 while read -r off len _; do
 	got=$(stat -c %s "$W/$(hx "$off")")
 	[[ $got == "$len" ]] || die "size of the copy $(hx "$off") is $got, want $len"
 done < "$WORK_DIR/extents.txt"
 log "ok: each copy has the length of its extent"
-stop_fuse src TERM
+while read -r off len _; do
+	cmp "$T/ext/$(hx "$off")" "$W/$(hx "$off")" || die "read back of the copy $(hx "$off")"
+done < "$WORK_DIR/extents.txt"
+log "ok: each copy reads back equal through the mount"
+stop_fuse ro TERM
 stop_fuse dst TERM
 check_dev "$DEV1" "$REF1" "copy: the source device is unchanged"
 drop_caches
@@ -143,9 +154,10 @@ dd_case() {
 	ref_put "$REF1" "$((base + bs * seek))" "$T/data"
 	check_dev "$DEV1" "$REF1" "dd bs=$bs seek=$seek conv=notrunc$extra to $(hx "$base"), $len bytes"
 }
+# The files of the cases do not overlap on the device.
 dd_case $((0x10000)) 512 3 10000
-dd_case 12345 4096 5 70001
-dd_case 0 1048576 2 $((3 * MIB + 77))
+dd_case $((0x30039)) 4096 5 70001
+dd_case $((0x1000000)) 1048576 2 $((3 * MIB + 77))
 dd_case $((0x200000)) 12345 1 50000
 dd_case $((0x400003)) 4096 0 9999 ,fsync
 
@@ -184,17 +196,27 @@ truncate -s 100 "$f"
 truncate -s 300000 "$f"
 [[ $(stat -c %s "$f") == 300000 ]] || die "truncate -s 300000"
 expect_fail "File too large" "truncate past the device end" truncate -s "$SIZE" "$f"
+cmp <(head -c 300000 "$f") <(dev_get "$DEV1" $((0xa00000)) 300000) ||
+	die "a range nobody wrote does not read the disk data"
+log "ok: the unwritten 300000 bytes of a00000 read the disk data"
+# A large size with no write changes nothing on the device.
+truncate -s $((4 * MIB)) "$M/1800000"
 check_dev "$DEV1" "$REF1" "truncate smaller, larger and past the end"
-if out=$(fallocate -l 4096 "$M/b00000" 2>&1); then
-	log "fallocate -l 4096 succeeds"
-else
-	log "fallocate -l 4096 fails: $out"
-fi
-expect_fail "" "fallocate --punch-hole" fallocate --punch-hole -o 0 -l 4096 "$M/b00000"
+fallocate -l 4096 "$M/b00000" || die "fallocate -l 4096 of a new name"
+[[ $(stat -c %s "$M/b00000") == 4096 ]] || die "fallocate does not grow the file to 4096"
+log "ok: fallocate -l 4096 creates the name with size 4096"
+expect_fail "Operation not supported" "fallocate --punch-hole" fallocate --punch-hole -o 0 -l 4096 "$M/b00000"
+expect_fail "Operation not supported" "fallocate --zero-range" fallocate --zero-range -o 0 -l 4096 "$M/b00000"
+expect_fail "No space left on device" "fallocate past the device end" \
+	fallocate -l 8192 "$M/$(hx $((SIZE - 4096)))"
 check_dev "$DEV1" "$REF1" "fallocate and punch hole"
-[[ $(stat -c %s "$M/1000") == $((SIZE - 4096)) ]] || die "stat -c %s of 1000"
+[[ $(stat -c %s "$M/a00000") == 300000 ]] || die "stat -c %s of a00000"
 stat -f "$M" > "$T/statfs" || die "stat -f of the mount"
 log "stat -f: $(tr -s ' \n' ' ' < "$T/statfs")"
+touch "$M/c00000"
+[[ $(stat -c %s "$M/c00000") == 0 ]] || die "touch of a new name: size is not 0"
+# rm of a file with a size and no write leaves the device unchanged.
+truncate -s 65536 "$M/c00000"
 before=$(stat -c '%a %u %g %s %Y' "$M/c00000")
 touch "$M/c00000"
 chmod 600 "$M/c00000"
@@ -205,13 +227,17 @@ log "stat of c00000: before [$before] after [$after]"
 [[ $before == "$after" ]] || die "touch, chmod or chown changed the attributes"
 check_dev "$DEV1" "$REF1" "touch, chmod, chown"
 expect_fail "Operation not permitted" "mv" mv "$M/c00000" "$M/d00000"
-expect_fail "Operation not permitted" "rm" rm -f "$M/c00000"
-# Every hex name exists, so the kernel answers mkdir of one with EEXIST
-# before it asks the file system; a name that does not exist reaches it.
-expect_fail "File exists" "mkdir of a hex name" mkdir "$M/e00000"
+expect_fail "Operation not permitted" "mkdir of a hex name" mkdir "$M/e00000"
 expect_fail "Operation not permitted" "mkdir of a new name" mkdir "$M/newdir"
-[[ -z $(ls -A "$M") ]] || die "ls of the root is not empty"
-log "ok: ls -A of the root is empty"
+ls -A "$M" > "$T/ls"
+for n in a00000 b00000 c00000; do
+	grep -qx "$n" "$T/ls" || die "ls does not list the created file $n"
+done
+log "ok: ls lists the created files ($(wc -l < "$T/ls") names)"
+rm "$M/c00000"
+[[ ! -e $M/c00000 ]] || die "c00000 stays after rm"
+! grep -qx c00000 < <(ls -A "$M") || die "ls lists c00000 after rm"
+log "ok: rm removes the entry"
 check_dev "$DEV1" "$REF1" "mv, rm, mkdir"
 
 # --- 5. Alias names and errors ---------------------------------------------
@@ -229,18 +255,14 @@ expect_fail "No space left on device" "dd write past the device end" \
 check_dev "$DEV1" "$REF1" "write past the device end"
 expect_fail "No space left on device" "dd write across the device end" \
 	dd if="$T/data" of="$M/$(hx $((SIZE - 4096)))" bs=8192 conv=notrunc status=none
-drop_caches
-if cmp -s "$DEV1" "$REF1"; then
-	log "a write across the device end leaves the device unchanged"
-else
-	head -c 4096 "$T/data" > "$T/part"
-	ref_put "$REF1" $((SIZE - 4096)) "$T/part"
-	check_dev "$DEV1" "$REF1" "write across the device end: the part before the end is written"
-fi
+check_dev "$DEV1" "$REF1" "write across the device end: no byte is written"
 expect_fail "No such file or directory" "cat of a malformed name" cat "$M/zz"
 expect_fail "Invalid argument" "create of a malformed name" dd if="$T/data" of="$M/zz" status=none
-expect_fail "No such device or address" "cat at the device end" cat "$M/$(hx "$SIZE")"
-expect_fail "No such device or address" "head past the device end" head -c 1 "$M/$(hx $((SIZE + 4096)))"
+expect_fail "No such device or address" "create at the device end" \
+	dd if="$T/data" of="$M/$(hx "$SIZE")" status=none
+expect_fail "No such device or address" "create past the device end" \
+	dd if="$T/data" of="$M/$(hx $((SIZE + 4096)))" status=none
+expect_fail "No such file or directory" "cat of a name nobody created" cat "$M/f00000"
 check_dev "$DEV1" "$REF1" "errors"
 
 # --- 6. fio with verify ----------------------------------------------------
@@ -275,12 +297,14 @@ log "=== 7. remount"
 stop_fuse rw TERM
 check_dev "$DEV1" "$REF1" "unmount"
 start_fuse rw2 "$DEV1" "$M" --rw
-for off in $((0x700000)) $((0xa00000)) $((0x500000)); do
-	[[ $(stat -c %s "$M/$(hx "$off")") == $((SIZE - off)) ]] ||
-		die "size of $(hx "$off") is not the default after remount"
-done
-[[ $(sha256sum < "$M/0") == $(sha256sum < "$REF1") ]] || die "data after remount"
-log "ok: same data and default sizes after remount"
+[[ -z $(ls -A "$M") ]] || die "a new read-write mount lists files"
+[[ ! -e $M/700000 ]] || die "700000 exists after remount"
+log "ok: the read-write remount is empty"
 stop_fuse rw2 TERM
+start_fuse ro2 "$DEV1" "$R" --ro
+[[ $(sha256sum < "$R/0") == $(sha256sum < "$REF1") ]] || die "data after remount"
+[[ $(stat -c %s "$R/700000") == $((SIZE - 0x700000)) ]] || die "size of 700000 on the read-only mount"
+log "ok: same data and default sizes on a read-only remount"
+stop_fuse ro2 TERM
 check_dev "$DEV1" "$REF1" "final"
 log "all file tool checks passed"

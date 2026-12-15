@@ -22,7 +22,7 @@ bt.py qb-info WEBUI_URL
     print the qBittorrent and libtorrent versions and the disk I/O type
 bt.py info-hash TORRENT
 bt.py truncate-files TORRENT MOUNT
-    truncate each file of the torrent on MOUNT to its length
+    create each file of the torrent on MOUNT with its length
 bt.py check-torrent TORRENT TRACKER_URL
     the torrent names TRACKER_URL as its only tracker
 bt.py netwatch OUT PID...
@@ -177,6 +177,10 @@ def tr_status(url):
     # error 3 is a local error such as an I/O error; 1 and 2 are tracker ones.
     if t['error'] == 3:
         raise RuntimeError('transmission local error: %s' % t['errorString'])
+    # status 0: stopped. Nothing in the test stops a torrent.
+    if t['status'] == 0 and t['recheckProgress'] == 0:
+        raise RuntimeError('transmission stopped the torrent: error %s %s'
+                           % (t['error'], t['errorString']))
     # status 5 and 6: queued to seed and seeding; 1 and 2: verify.
     done = t['percentDone'] >= 1 and t['leftUntilDone'] == 0 and t['status'] in (5, 6)
     return done, t['percentDone'], json.dumps(t)
@@ -310,7 +314,9 @@ STATUS = {'lt': lt_status, 'tr': tr_status, 'qb': qb_status, 'ezio': ezio_status
           'a2': a2_status}
 
 
-def wait(client, endpoint, timeout, label):
+def wait(client, endpoint, timeout, label, watch=()):
+    """Wait until the client is complete. Each (client, endpoint) of WATCH is
+    asked too, so that an error of the other side stops the wait at once."""
     fn = STATUS[client]
     start = time.monotonic()
     last = -100.0
@@ -321,6 +327,11 @@ def wait(client, endpoint, timeout, label):
             done, progress, detail = fn(endpoint)
         except (OSError, urllib.error.URLError) as e:
             done, progress, detail = None, 0, 'not reachable: %s' % e
+        for wc, we in watch:
+            try:
+                STATUS[wc](we)
+            except (OSError, urllib.error.URLError):
+                pass
         if done:
             print('%s complete after %.1f s: %s' % (label, el, detail), flush=True)
             return
@@ -382,8 +393,13 @@ def truncate_files(torrent, mount):
         meta, _ = bdecode(f.read())
     files = meta[b'info'][b'files']
     for fe in files:
-        os.truncate(os.path.join(mount, fe[b'path'][-1].decode()), fe[b'length'])
-    print('truncated %d files to their torrent length' % len(files))
+        # O_CREAT: a read-write mount starts empty. truncate changes no data.
+        fd = os.open(os.path.join(mount, fe[b'path'][-1].decode()), os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            os.ftruncate(fd, fe[b'length'])
+        finally:
+            os.close(fd)
+    print('created %d files with their torrent length' % len(files))
 
 
 def check_torrent(torrent, url):
@@ -454,7 +470,7 @@ def main():
     elif cmd == 'ezio-shutdown':
         ezio_shutdown(a[0])
     elif cmd == 'wait':
-        wait(a[0], a[1], float(a[2]), a[3])
+        wait(a[0], a[1], float(a[2]), a[3], list(zip(a[4::2], a[5::2])))
     elif cmd == 'ping':
         ping(a[0], a[1])
     elif cmd == 'qb-info':

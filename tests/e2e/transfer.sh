@@ -102,6 +102,9 @@ mkdir -p "$WORK_DIR/srcmnt"
 mount "$SRC_DEV" "$WORK_DIR/srcmnt"
 MOUNTS+=("$WORK_DIR/srcmnt")
 python3 "$E2E_DIR/fill.py" "$WORK_DIR/srcmnt" 300 150 3000 | tee "$LOG_DIR/fill.txt"
+# Allocated ranges that are all zero: a client that skips zero blocks
+# leaves the random target data there, and the compare finds it.
+dd if=/dev/zero of="$WORK_DIR/srcmnt/zeros.bin" bs=1M count=32 conv=fsync status=none
 (cd "$WORK_DIR/srcmnt" && find . -path ./lost+found -prune -o -type f -print0 |
 	sort -z | xargs -0 sha256sum) > "$CHECKSUMS"
 log "source: $(wc -l < "$CHECKSUMS") files, $(df -h --output=used "$WORK_DIR/srcmnt" | tail -n 1) used"
@@ -154,6 +157,8 @@ log "opentracker on 127.0.0.1:$TRACKER_PORT, info-hash $INFO_HASH"
 log "=== 3. target device"
 random_file "$WORK_DIR/tgt.img" "$IMAGE_MIB"
 cp "$WORK_DIR/tgt.img" "$WORK_DIR/tgt.before"
+python3 "$E2E_DIR/verify.py" zeros "$TORRENT" "$SRC_DEV" "$WORK_DIR/tgt.before" $((32 * 1048576)) |
+	tee "$LOG_DIR/zeros.txt"
 new_loop TGT_DEV "$WORK_DIR/tgt.img"
 SRC_SHA=$(dev_sha "$SRC_DEV")
 log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
@@ -181,6 +186,7 @@ write_transmission_conf() {
   "download-dir": "$sp",
   "incomplete-dir-enabled": false,
   "rename-partial-files": false,
+  "torrent-added-verify-mode": "full",
   "preallocation": 0,
   "dht-enabled": false,
   "lpd-enabled": false,
@@ -294,14 +300,17 @@ start_client() {
 		local rpc=$((6800 + idx)) alloc=none
 		# The seeder only reads; the leecher takes the mode under test.
 		[[ $seed == seed ]] || alloc=$ARIA2_ALLOC
-		# --check-integrity: the files exist with no control file; aria2
-		# hashes them instead of refusing to start. --seed-ratio=0.0: seed
-		# until stopped.
+		# The seeder files exist with no control file: --check-integrity
+		# makes aria2 hash them instead of refusing to start. The leecher
+		# starts on an empty mount and needs no such option.
+		# --seed-ratio=0.0: seed until stopped.
+		local verify=()
+		[[ $seed == seed ]] && verify=(--check-integrity=true)
 		aria2c --enable-rpc --rpc-listen-port="$rpc" --rpc-listen-all=false \
 			--dir="$target" --listen-port="$port" --interface=127.0.0.1 --disable-ipv6=true \
 			--enable-dht=false --enable-dht6=false --bt-enable-lpd=false \
 			--enable-peer-exchange=false --bt-tracker-interval=5 \
-			--check-integrity=true --seed-ratio=0.0 --file-allocation="$alloc" \
+			"${verify[@]}" --seed-ratio=0.0 --file-allocation="$alloc" \
 			--console-log-level=notice --summary-interval=10 \
 			--log="$dir/aria2.log" --log-level=info \
 			"$TORRENT" < /dev/null > "$log" 2>&1 &
@@ -354,9 +363,12 @@ start_client() {
 	esac
 }
 
+# wait_client ROLE [OTHER_ROLE]: wait for ROLE; an error of OTHER_ROLE
+# ends the wait at once.
 wait_client() {
-	local role=$1
-	python3 -u "$PY" wait "${CKIND[$role]}" "${CEND[$role]}" "$TIMEOUT" "$role" |
+	local role=$1 other=()
+	[[ -n ${2:-} ]] && other=("${CKIND[$2]}" "${CEND[$2]}")
+	python3 -u "$PY" wait "${CKIND[$role]}" "${CEND[$role]}" "$TIMEOUT" "$role" "${other[@]}" |
 		tee "$LOG_DIR/wait-$role.txt"
 }
 
@@ -388,7 +400,8 @@ else
 	if [[ $SEEDER == aria2 ]]; then
 		# aria2 opens the files read-only only when their sizes sum to the
 		# torrent length; else it opens them for write, which fails on a
-		# read-only mount. truncate sets the sizes and changes no data.
+		# read-only mount. So the files are created on a read-write mount
+		# with their lengths; this changes no data.
 		start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --rw
 		python3 "$PY" truncate-files "$TORRENT" "$WORK_DIR/seed/$PART"
 	else
@@ -407,11 +420,11 @@ else
 	start_fuse leecher "$TGT_DEV" "$WORK_DIR/leech/$PART" --rw
 	start_client leecher "$LEECHER" 2 "$WORK_DIR/leech" leech
 fi
-wait_client leecher
+wait_client leecher seeder
 log "download took $((SECONDS - t0)) s"
 if [[ $LEECHER != ezio ]]; then
-	python3 "$E2E_DIR/verify.py" sizes "$TORRENT" "$WORK_DIR/leech/$PART" \
-		"$(blockdev --getsize64 "$TGT_DEV")" | tee -a "$LOG_DIR/extents.txt"
+	python3 "$E2E_DIR/verify.py" sizes "$TORRENT" "$WORK_DIR/leech/$PART" |
+		tee -a "$LOG_DIR/extents.txt"
 	log "files of the leecher ($LEECHER) beside the mount: $(find "$WORK_DIR/leech" -mindepth 1 -maxdepth 1 -printf "%f ")"
 fi
 

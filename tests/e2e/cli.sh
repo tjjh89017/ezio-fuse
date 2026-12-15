@@ -209,9 +209,9 @@ echo user_allow_other >> /etc/fuse.conf
 start_fuse u-ao "$DEV" "$U/m" --rw --allow-other
 gen 4343 777 "$WORK_DIR/u2.data"
 chmod 644 "$WORK_DIR/u2.data"
-as "$USER2" head -c 4096 "$U/m/1000" > /dev/null || die "read by $USER2 with --allow-other"
 as "$USER2" dd if="$WORK_DIR/u2.data" of="$U/m/300003" conv=notrunc status=none ||
 	die "write by $USER2 with --allow-other"
+as "$USER2" cat "$U/m/300003" | cmp - "$WORK_DIR/u2.data" || die "read by $USER2 with --allow-other"
 stop_fuse u-ao TERM
 ref_put "$WORK_DIR/before.img" $((0x300003)) "$WORK_DIR/u2.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "--allow-other: $USER2 reads and writes"
@@ -238,7 +238,7 @@ log "ok: -h and -v exit with 0; version: $(head -n 1 "$LOG_DIR/version.txt")"
 
 start_fuse_args short "$MNT" -d "$DEV" -w -a "$MNT"
 grep -q 'allow_other' /proc/mounts && log "allow_other is in the mount options" || true
-head -c 4096 "$MNT/1000" > /dev/null
+ls -A "$MNT" > /dev/null
 stop_fuse short TERM
 log "ok: -d DEV -w -a"
 

@@ -10,7 +10,7 @@
 # Environment (see also lib.sh):
 #   SEED                  seed of all random data (default: random, printed)
 #   RSYNC_SPARSE_EXPECT   --inplace --sparse over zero blocks: written, kept
-#                         or detect (default detect)
+#                         or detect (default kept: skipped blocks keep the old data)
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -21,7 +21,7 @@ need_root
 need_cmd rsync losetup cmp dd python3
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
 SEED=${SEED:-$RANDOM$RANDOM}
-RSYNC_SPARSE_EXPECT=${RSYNC_SPARSE_EXPECT:-detect}
+RSYNC_SPARSE_EXPECT=${RSYNC_SPARSE_EXPECT:-kept}
 export LC_ALL=C
 log "seed $SEED (SEED=$SEED repeats this run)"
 rsync --version | head -n 1
@@ -121,11 +121,15 @@ expect_copy big "rsync -a, again, and with --checksum"
 # --- 3. Delta mode on a small device ---------------------------------------
 log "=== 3. rsync --inplace --no-whole-file (small device)"
 start_fuse r3 "${DEVS[small]}" "$M" --rw
-t0=$(date +%s.%N)
-rsync -r --inplace --no-whole-file --stats "$SMALL/src/" "$M/" > "$LOG_DIR/rsync-delta.txt"
-t1=$(date +%s.%N)
-grep -E 'Number of regular files transferred|Literal data|Matched data|Total bytes' "$LOG_DIR/rsync-delta.txt"
-log "delta mode took $(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.1f", b - a}') s for a $((4 * MIB)) byte device"
+# The first run creates the files; the second finds them and sends deltas.
+for run in 1 2; do
+	t0=$(date +%s.%N)
+	rsync -r --inplace --no-whole-file --stats "$SMALL/src/" "$M/" > "$LOG_DIR/rsync-delta-$run.txt"
+	t1=$(date +%s.%N)
+	grep -E 'Number of regular files transferred|Literal data|Matched data|Total bytes' \
+		"$LOG_DIR/rsync-delta-$run.txt"
+	log "delta mode run $run took $(awk -v a="$t0" -v b="$t1" 'BEGIN {printf "%.1f", b - a}') s"
+done
 sizes small
 stop_fuse r3 TERM
 expect_copy small "rsync --inplace --no-whole-file"
@@ -158,32 +162,38 @@ python3 "$FC" compare-copy "$BIG/extents-sparse.txt" "$BIG/zeros.txt" "$BIG/src.
 log "=== 6. rsync --delete"
 reset big
 start_fuse r6 "${DEVS[big]}" "$M" --rw
+# An extra name past the last extent; --delete unlinks it, the disk stays.
+truncate -s 4096 "$M/3fff000"
 rsync -r --inplace --whole-file --delete -i "$BIG/src/" "$M/" > "$LOG_DIR/rsync-delete.txt"
-if grep -q '^\*deleting' "$LOG_DIR/rsync-delete.txt"; then
-	grep '^\*deleting' "$LOG_DIR/rsync-delete.txt" | head
-	die "rsync --delete deleted names"
-fi
-log "ok: rsync --delete deletes nothing"
+grep '^\*deleting' "$LOG_DIR/rsync-delete.txt" || true
+grep -qx '\*deleting *3fff000' "$LOG_DIR/rsync-delete.txt" || die "rsync --delete did not delete the extra name"
+[[ $(grep -c '^\*deleting' "$LOG_DIR/rsync-delete.txt") == 1 ]] || die "rsync --delete deleted other names"
+[[ ! -e $M/3fff000 ]] || die "the extra name stays after --delete"
+log "ok: rsync --delete removes only the extra name"
 stop_fuse r6 TERM
 expect_copy big "rsync --delete"
 
 # --- 7. The mount as the source ----------------------------------------------
 log "=== 7. the mount as the source"
+start_fuse r7ro "${DEVS[big]}" "$M" --ro
+mkdir -p "$WORK_DIR/out-ro" "$WORK_DIR/out-r" "$WORK_DIR/out-list"
+rsync -r "$M/" "$WORK_DIR/out-ro/"
+[[ -z $(ls -A "$WORK_DIR/out-ro") ]] || die "a recursive copy from the read-only mount copied files"
+log "ok: a recursive copy from the read-only mount copies no file (readdir is empty)"
+stop_fuse r7ro TERM
 start_fuse r7 "${DEVS[big]}" "$M" --rw
-mkdir -p "$WORK_DIR/out-r" "$WORK_DIR/out-list"
-rsync -r "$M/" "$WORK_DIR/out-r/"
-[[ -z $(ls -A "$WORK_DIR/out-r") ]] || die "a recursive copy from the mount copied files"
-log "ok: a recursive copy from the mount copies no file (readdir is empty)"
 while read -r off len _; do
 	truncate -s "$len" "$M/$(hx "$off")"
 	hx "$off"
 	echo
 done < "$BIG/extents.txt" > "$WORK_DIR/names.txt"
 rsync --files-from="$WORK_DIR/names.txt" "$M/" "$WORK_DIR/out-list/"
+rsync -r "$M/" "$WORK_DIR/out-r/"
 for f in "$BIG/src"/*; do
-	cmp "$f" "$WORK_DIR/out-list/${f##*/}" || die "copy of ${f##*/} from the mount"
+	cmp "$f" "$WORK_DIR/out-list/${f##*/}" || die "--files-from copy of ${f##*/} from the mount"
+	cmp "$f" "$WORK_DIR/out-r/${f##*/}" || die "recursive copy of ${f##*/} from the mount"
 done
-log "ok: --files-from copies each name with its truncated length"
+log "ok: --files-from and a recursive copy give each created name with its length"
 stop_fuse r7 TERM
 expect_copy big "the mount as the source changes nothing"
 

@@ -11,7 +11,7 @@ filecheck.py zero IMAGE ZEROS
     write the zero runs into IMAGE
 filecheck.py compare-copy EXTENTS ZEROS SOURCE TARGET BEFORE SPARSE_MODE
     each extent of TARGET equals SOURCE, each byte outside the extents
-    equals BEFORE. Extents of the method cp-sparse may keep the BEFORE
+    equals BEFORE. Extents of a sparse method may keep the BEFORE
     bytes in their zero runs: SPARSE_MODE is "written" (zeros reach the
     device), "kept" (the old bytes stay) or "detect" (report only).
 """
@@ -19,7 +19,8 @@ import os
 import random
 import sys
 
-METHODS = ['head', 'cp', 'cp-sparse', 'cp-reflink', 'cp-p', 'xargs']
+METHODS = ['head', 'cp', 'cp-never', 'cp-sparse', 'dd-sparse', 'cp-holesrc', 'cp-reflink',
+           'cp-p', 'xargs']
 KIB = 1024
 # Zero runs sit at a 128 KiB aligned position inside the extent file, so
 # that a copy tool sees whole zero blocks in its buffers.
@@ -45,16 +46,17 @@ def plan(seed, size, out_ext, out_zero):
     i = 0
     while True:
         method = METHODS[i % len(METHODS)]
-        # Every third extent is large and holds a zero run; the others are
-        # small with lengths off the 512 and 4096 grids.
-        if i % 3 == 0:
+        # Every second extent is large and holds a zero run, so each method
+        # meets one (the method count is odd); the others are small with
+        # lengths off the 512 and 4096 grids.
+        if i % 2 == 0:
             length = rng.randrange(ZERO_AT + ZERO_LEN + 8 * KIB, 1536 * KIB)
         else:
             length = rng.randrange(1, 200 * KIB)
         if pos + length >= size - 64 * KIB:
             break
         ext.append((pos, length, method))
-        if i % 3 == 0:
+        if i % 2 == 0:
             zeros.append((pos + ZERO_AT, ZERO_LEN))
         # Gaps from 1 byte to 64 KiB, many smaller than one page.
         pos += length + rng.choice([1, 7, 512, 1000, 4095, 4096, 5000, rng.randrange(1, 64 * KIB)])
@@ -95,7 +97,9 @@ def compare_copy(extents, zeros, source, target, before, mode):
     fs, ft, fb = (os.open(p, os.O_RDONLY) for p in (source, target, before))
     size = os.lseek(ft, 0, os.SEEK_END)
     bad = 0
-    sparse = {'written': 0, 'kept': 0, 'other': 0}
+    # Counts of zero runs per method. Only the sparse methods follow MODE;
+    # plain cp from a source with holes is recorded, whatever it does.
+    runs = {}
     pos = 0
     for off, length, method in ext:
         if off > pos and pread_all(ft, off - pos, pos) != pread_all(fb, off - pos, pos):
@@ -104,7 +108,9 @@ def compare_copy(extents, zeros, source, target, before, mode):
         want = bytearray(pread_all(fs, length, off))
         got = pread_all(ft, length, off)
         old = pread_all(fb, length, off)
-        if method == 'cp-sparse':
+        if 'sparse' in method or method == 'cp-holesrc':
+            sparse = runs.setdefault(method, {'written': 0, 'kept': 0, 'other': 0})
+            free = method == 'cp-holesrc' or mode == 'detect'
             for zo, zl in zr:
                 if off <= zo < off + length:
                     a, b = zo - off, zo - off + zl
@@ -112,7 +118,7 @@ def compare_copy(extents, zeros, source, target, before, mode):
                         sparse['written'] += 1
                     elif got[a:b] == old[a:b]:
                         sparse['kept'] += 1
-                        if mode != 'written':
+                        if free or mode == 'kept':
                             want[a:b] = old[a:b]
                     else:
                         sparse['other'] += 1
@@ -125,17 +131,20 @@ def compare_copy(extents, zeros, source, target, before, mode):
     if pos < size and pread_all(ft, size - pos, pos) != pread_all(fb, size - pos, pos):
         print('FAIL gap after the last extent changed')
         bad += 1
-    print('cp --sparse=always zero runs: %d written as zeros, %d kept the old bytes, %d other'
-          % (sparse['written'], sparse['kept'], sparse['other']))
-    if sparse['other']:
-        print('FAIL a zero run of cp --sparse=always is partly written')
-        bad += 1
-    if mode == 'written' and sparse['kept']:
-        print('FAIL expected zeros on the device for cp --sparse=always')
-        bad += 1
-    if mode == 'kept' and sparse['written']:
-        print('FAIL expected the old bytes to stay for cp --sparse=always')
-        bad += 1
+    for method, c in sorted(runs.items()):
+        print('zero runs of %s: %d zeros on the device, %d kept the old bytes, %d other'
+              % (method, c['written'], c['kept'], c['other']))
+        if c['other']:
+            print('FAIL a zero run of %s is partly written' % method)
+            bad += 1
+        if method == 'cp-holesrc':
+            continue
+        if mode == 'written' and c['kept']:
+            print('FAIL expected zeros on the device for %s' % method)
+            bad += 1
+        if mode == 'kept' and c['written']:
+            print('FAIL expected the old bytes to stay for %s' % method)
+            bad += 1
     print('%d extents checked, %d failure(s)' % (len(ext), bad))
     if bad:
         sys.exit(1)

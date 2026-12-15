@@ -108,19 +108,57 @@ def cmd_extents(torrent, require_subpage=False):
         sys.exit('the source does not prove the sub-page case: need both counts above zero')
 
 
+def cmd_zeros(torrent, source, target, minimum):
+    """Zero bytes inside the extents, in runs of whole 4 KiB blocks, where the
+    target has other data. A client that skips zero blocks fails there."""
+    _, ext, _ = extents(torrent)
+    total = runs = 0
+    with open(source, 'rb') as fs, open(target, 'rb') as ft:
+        for off, length in ext:
+            a = (off + PAGE - 1) // PAGE * PAGE
+            run = 0
+            while a + PAGE <= off + length:
+                fs.seek(a)
+                ft.seek(a)
+                if fs.read(PAGE) == bytes(PAGE) and ft.read(PAGE) != bytes(PAGE):
+                    total += PAGE
+                    run += 1
+                elif run:
+                    runs += 1
+                    run = 0
+                a += PAGE
+            runs += 1 if run else 0
+    print('zero blocks in the extents over non-zero target data: %d bytes in %d runs'
+          % (total, runs))
+    if total < int(minimum):
+        sys.exit('the source has less than %s zero bytes inside its extents: '
+                 'a client that skips zero blocks is not detected' % minimum)
+
+
 def cmd_sizes(torrent, mount, size):
-    """Count the files on MOUNT by size: the extent length, the default size
-    (to the device end) or another size."""
+    """Each file of the torrent on a read-write MOUNT: it exists and has the
+    extent length. A read-write mount lists only created files."""
     _, ext, widths = extents(torrent)
     width = max(widths)
-    count = {'exact': 0, 'default': 0, 'other': 0}
+    count = {'exact': 0, 'missing': 0, 'other': 0}
+    first = None
     for off, length in ext:
-        st = os.stat(os.path.join(mount, '%0*x' % (width, off))).st_size
-        key = 'exact' if st == length else 'default' if st == int(size) - off else 'other'
+        try:
+            st = os.stat(os.path.join(mount, '%0*x' % (width, off))).st_size
+        except FileNotFoundError:
+            st = None
+        key = 'exact' if st == length else 'missing' if st is None else 'other'
         count[key] += 1
-    print('sizes of the %d files on the mount: %d the extent length, %d the default '
-          '(to the device end), %d other' % (len(ext), count['exact'], count['default'],
-                                             count['other']))
+        if key != 'exact' and first is None:
+            first = '0x%x: size %s, want %d' % (off, st, length)
+    listed = len(os.listdir(mount))
+    print('sizes of the %d files on the mount: %d the extent length, %d missing, %d other; '
+          'ls lists %d names' % (len(ext), count['exact'], count['missing'], count['other'],
+                                 listed))
+    if first:
+        sys.exit('first file with a wrong size: ' + first)
+    if listed != len(ext):
+        sys.exit('ls lists %d names, the torrent has %d files' % (listed, len(ext)))
 
 
 def bad_bytes(fa, fb, off, end, limit=1 << 16):
@@ -185,7 +223,9 @@ if __name__ == '__main__':
     if sys.argv[1] == 'extents':
         cmd_extents(sys.argv[2], '--require-subpage' in sys.argv[3:])
     elif sys.argv[1] == 'sizes':
-        cmd_sizes(*sys.argv[2:5])
+        cmd_sizes(*sys.argv[2:4])
+    elif sys.argv[1] == 'zeros':
+        cmd_zeros(*sys.argv[2:6])
     elif sys.argv[1] == 'compare':
         cmd_compare(*sys.argv[2:6])
     else:
