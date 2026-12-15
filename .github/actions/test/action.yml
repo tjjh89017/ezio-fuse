@@ -37,8 +37,11 @@ runs:
     # CI must reach the tests: they fail instead of skip when it is set.
     - name: Test
       shell: bash
+      # A hung test prints where it waits, and its FUSE connections are
+      # aborted, before the job limit ends it without a trace.
       run: |
-        sudo env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
+        bash .github/scripts/watchdog.sh 240 \
+          env "PATH=$PATH" "HOME=$HOME" "CI=${CI:-}" "GOTOOLCHAIN=${GOTOOLCHAIN:-}" \
           "GOPATH=$(go env GOPATH)" "GOCACHE=$(go env GOCACHE)" \
           "GOMODCACHE=$(go env GOMODCACHE)" make test
 
