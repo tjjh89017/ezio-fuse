@@ -4,6 +4,8 @@
 model in memory.
 
 stressfs.py run MNT IMAGE SERVED OFFSET SEED SECONDS WORKERS
+stressfs.py diff IMAGE DEVICE SERVED OFFSET SEED WORKERS
+    the ranges where DEVICE differs from IMAGE, with the file of each
     MNT     read-write mount
     IMAGE   expected device content; it holds the device content at the
             start, and the result is written back into it at the end
@@ -287,6 +289,11 @@ def run(mnt, image, served, offset, seed, seconds, workers):
                     # The model is the expected device content of the extents.
                     for e in own:
                         os.pwrite(img.fileno(), bytes(e.model), offset + e.off)
+                    history = os.environ.get('STRESS_HISTORY')
+                    if history:
+                        with open(history, 'a') as f:
+                            for e in own:
+                                f.write('%s: %s\n' % (e.where(), '; '.join(e.history)))
                 except Failure as failure:
                     print('FAIL: %s' % failure, flush=True)
                     code = 1
@@ -324,12 +331,43 @@ def run(mnt, image, served, offset, seed, seconds, workers):
     sys.exit(1 if failed else 0)
 
 
+def diff(image, device, served, offset, seed, workers):
+    extents = plan(random.Random(seed), served, workers * 6)
+    with open(image, 'rb') as f:
+        want = f.read()
+    with open(device, 'rb') as f:
+        got = f.read(len(want))
+    ranges = []
+    i = 0
+    while i < len(want) and len(ranges) < 20:
+        if want[i] == got[i]:
+            i += 1
+            continue
+        start = i
+        while i < len(want) and want[i] != got[i]:
+            i += 1
+        ranges.append((start, i))
+    for start, end in ranges:
+        where = 'outside every file'
+        for o, n, _ in extents:
+            if offset + o <= start < offset + o + n:
+                where = 'file %x (length %d) at %d to %d' % (o, n, start - offset - o, end - offset - o)
+        zeros = got[start:end].count(0)
+        print('device bytes %d to %d differ (%d bytes, %d of them 0), %s; expected %s, device %s'
+              % (start, end, end - start, zeros, where, want[start:start + 16].hex(), got[start:start + 16].hex()))
+
+
 def main():
-    if sys.argv[1] != 'run':
+    if sys.argv[1] == 'run':
+        mnt, image = sys.argv[2], sys.argv[3]
+        served, offset, seed, seconds, workers = (int(v) for v in sys.argv[4:9])
+        run(mnt, image, served, offset, seed, seconds, workers)
+    elif sys.argv[1] == 'diff':
+        image, device = sys.argv[2], sys.argv[3]
+        served, offset, seed, workers = (int(v) for v in sys.argv[4:8])
+        diff(image, device, served, offset, seed, workers)
+    else:
         sys.exit('unknown command %s' % sys.argv[1])
-    mnt, image = sys.argv[2], sys.argv[3]
-    served, offset, seed, seconds, workers = (int(v) for v in sys.argv[4:9])
-    run(mnt, image, served, offset, seed, seconds, workers)
 
 
 if __name__ == '__main__':
