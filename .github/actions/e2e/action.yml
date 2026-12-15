@@ -161,6 +161,22 @@ runs:
         case "$SUITE" in
           cli) sudo env "${vars[@]}" bash tests/e2e/cli.sh ;;
           fileops)
+            if [ -n "$IMAGE" ]; then
+              mkdir -p "$RUNNER_TEMP/e2e-logs"
+              rc=0
+              # Root in the container mounts directly; /dev of the host gives
+              # /dev/fuse and the loop devices.
+              docker run --rm --init --privileged --name ezio-fuse-e2e \
+                -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/e2e-logs:/logs" -v /dev:/dev \
+                -v "$bin:/usr/local/bin/ezio-fuse:ro" -v "$covdir:$covdir" \
+                -e EZIO_FUSE_BIN=/usr/local/bin/ezio-fuse -e LOG_DIR=/logs -e GOCOVERDIR="$covdir" \
+                "$IMAGE" sh /src/tests/e2e/container.sh || rc=$?
+              # Loop devices belong to the host kernel: detach any that the
+              # container left behind.
+              losetup -l -n -O NAME,BACK-FILE | awk '/ezio-fuse-e2e/ {print $1}' |
+                xargs -r -n 1 sudo losetup -d || true
+              exit "$rc"
+            fi
             sudo env "${vars[@]}" bash tests/e2e/fileops.sh
             sudo env "${vars[@]}" bash tests/e2e/rsync.sh ;;
           transfer) sudo env "${vars[@]}" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;

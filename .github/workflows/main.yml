@@ -161,10 +161,18 @@ jobs:
     needs: build-required
     strategy:
       fail-fast: false
+      # The file tools of the runner (uutils on Ubuntu 26.04) and of other
+      # distributions in containers: GNU on Debian, the base of Clonezilla
+      # Live, and Fedora; BusyBox and musl on Alpine. The tags move by
+      # themselves; the weekly run sees their changes.
       matrix:
         arch: [amd64, arm64]
         os:
           - { name: host, image: '' }
+          - { name: debian-stable, image: 'debian:stable' }
+          - { name: debian-sid, image: 'debian:sid' }
+          - { name: fedora, image: 'fedora:latest' }
+          - { name: alpine, image: 'alpine:latest' }
     steps:
       - uses: actions/checkout@v7
         with:
