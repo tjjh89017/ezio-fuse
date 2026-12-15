@@ -301,13 +301,17 @@ else
 	fio --version
 	FIO_OFF=$((32 * MIB))
 	for engine in psync mmap; do
-		# The 4 jobs share one file. Created here with its full size, so that
-		# no job lays it out while another one writes.
-		truncate -s $((8 * MIB)) "$M/$(hx "$FIO_OFF")"
-		fio --name="$engine" --filename="$M/$(hx "$FIO_OFF")" --ioengine="$engine" \
-			--rw=randwrite --bs=4k --size=2M --offset_increment=2M --numjobs=4 \
+		# 4 jobs, each with a file of its own (2 MiB each), created here with
+		# the full size so that fio does not lay them out.
+		jobs=()
+		for j in 0 1 2 3; do
+			f=$M/$(hx $((FIO_OFF + j * 2 * MIB)))
+			truncate -s $((2 * MIB)) "$f"
+			jobs+=(--name="$engine$j" --filename="$f")
+		done
+		fio --ioengine="$engine" --rw=randwrite --bs=4k --size=2M \
 			--verify=crc32c --verify_fatal=1 --do_verify=1 --fallocate=none \
-			--randseed="$SEED" --group_reporting --output="$LOG_DIR/fio-$engine.txt" ||
+			--randseed="$SEED" --group_reporting --output="$LOG_DIR/fio-$engine.txt" "${jobs[@]}" ||
 			{
 				cat "$LOG_DIR/fio-$engine.txt"
 				fail "fio $engine"
