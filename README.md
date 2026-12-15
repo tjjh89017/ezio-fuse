@@ -57,6 +57,10 @@ sudo ezio-fuse --device /dev/sda --offset $((2048 * 512)) --rw /mnt/ezio
 `0x` such as `0x100000`. Any byte value is allowed. A number without `0x`
 must be decimal: `AABBCC` and `0100000` are refused, because a copied file
 name is hex. An offset at or above the device size fails before the mount.
+ezio-fuse serves an offset that is not aligned, but logs a warning: for an
+offset that is not a multiple of the sector size (512 for a regular file),
+which is probably a typing error, or else for one that is not a multiple of
+4096, which can make the I/O slower.
 
 - Only the start is set, not the end. A file can reach the end of the whole
   disk, so a client can write past the end of the partition into the next

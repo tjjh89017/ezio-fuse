@@ -35,9 +35,12 @@ type Device struct {
 	// base is the device byte where the served area starts.
 	base int64
 	// size is the size of the served area: the device size minus base.
-	size     int64
-	block    bool
-	writable bool
+	size int64
+	// sectorSize is the logical sector size of a block device, and 512 for
+	// a regular file.
+	sectorSize int64
+	block      bool
+	writable   bool
 	// fsync is unix.Fsync, and a test replaces it.
 	fsync func(fd int) error
 
@@ -101,7 +104,13 @@ func newDevice(file *os.File, path string, block, writable bool, base int64) (*D
 
 	fd := int(file.Fd())
 	size := info.Size()
+	sectorSize := int64(512)
 	if block {
+		sector, err := unix.IoctlGetInt(fd, unix.BLKSSZGET)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read sector size: %w", path, err)
+		}
+		sectorSize = int64(sector)
 		n, err := unix.IoctlGetUint64(fd, unix.BLKGETSIZE64)
 		if err != nil {
 			return nil, fmt.Errorf("%s: read device size: %w", path, err)
@@ -119,14 +128,15 @@ func newDevice(file *os.File, path string, block, writable bool, base int64) (*D
 	}
 
 	return &Device{
-		file:     file,
-		fd:       fd,
-		path:     path,
-		base:     base,
-		size:     size - base,
-		block:    block,
-		writable: writable,
-		fsync:    unix.Fsync,
+		file:       file,
+		fd:         fd,
+		path:       path,
+		base:       base,
+		size:       size - base,
+		sectorSize: sectorSize,
+		block:      block,
+		writable:   writable,
+		fsync:      unix.Fsync,
 	}, nil
 }
 
@@ -149,6 +159,10 @@ func (d *Device) Path() string { return d.path }
 // Size returns the size of the served area in bytes. It is fixed for the
 // lifetime of d.
 func (d *Device) Size() int64 { return d.size }
+
+// SectorSize returns the logical sector size of a block device, and 512 for
+// a regular file.
+func (d *Device) SectorSize() int64 { return d.sectorSize }
 
 // Base returns the device byte where the served area starts.
 func (d *Device) Base() int64 { return d.base }

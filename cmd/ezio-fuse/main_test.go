@@ -182,6 +182,32 @@ func TestParseOffset(t *testing.T) {
 	}
 }
 
+func TestOffsetWarning(t *testing.T) {
+	const sector = "offset is not a multiple of the sector size; check that it is correct"
+	const page = "offset is not a multiple of 4096: the data is correct, but the I/O can be slower"
+	tests := []struct {
+		offset, sectorSize int64
+		want               string
+	}{
+		{offset: 0, sectorSize: 512, want: ""},
+		{offset: 0, sectorSize: 4096, want: ""},
+		{offset: 512, sectorSize: 512, want: page},
+		{offset: 512, sectorSize: 4096, want: sector},
+		{offset: 4096, sectorSize: 512, want: ""},
+		{offset: 4096, sectorSize: 4096, want: ""},
+		{offset: 63 * 512, sectorSize: 512, want: page},
+		{offset: 63 * 512, sectorSize: 4096, want: sector},
+		{offset: 2048 * 512, sectorSize: 4096, want: ""},
+		{offset: 12345, sectorSize: 512, want: sector},
+		{offset: 12345, sectorSize: 4096, want: sector},
+	}
+	for _, tt := range tests {
+		if got := offsetWarning(tt.offset, tt.sectorSize); got != tt.want {
+			t.Errorf("offsetWarning(%d, %d) = %q, want %q", tt.offset, tt.sectorSize, got, tt.want)
+		}
+	}
+}
+
 func TestRunHelpVersionAndUsage(t *testing.T) {
 	tests := []struct {
 		name       string

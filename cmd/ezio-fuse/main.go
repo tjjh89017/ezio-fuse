@@ -220,6 +220,20 @@ func parseOffset(text string) (int64, error) {
 	return off, nil
 }
 
+// offsetWarning returns the warning for an offset that is not aligned, or
+// "" for an aligned offset. A partition always starts at a sector, so an
+// offset off the sector size is probably a typing error.
+func offsetWarning(offset, sectorSize int64) string {
+	switch {
+	case offset%sectorSize != 0:
+		return "offset is not a multiple of the sector size; check that it is correct"
+	case offset%4096 != 0:
+		return "offset is not a multiple of 4096: the data is correct, but the I/O can be slower"
+	default:
+		return ""
+	}
+}
+
 // serve mounts the device and blocks until the mount ends. It returns
 // exitOK only when the mount, the unmount and the final sync succeeded.
 func serve(line commandLine, logger zerolog.Logger) int {
@@ -234,6 +248,14 @@ func serve(line commandLine, logger zerolog.Logger) int {
 		}
 		logger.Error().Err(err).Msg("open device")
 		return exitError
+	}
+
+	if warning := offsetWarning(device.Base(), device.SectorSize()); warning != "" {
+		base := device.Base()
+		logger.Warn().
+			Str("offset", fmt.Sprintf("%#x (%d)", base, base)).
+			Int64("sector_size", device.SectorSize()).
+			Msg(warning)
 	}
 
 	fileSystem := filesystem.New(device, filesystem.Config{

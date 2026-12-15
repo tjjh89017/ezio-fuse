@@ -219,6 +219,9 @@ func TestOpenBase(t *testing.T) {
 			if d.Size() != tt.wantSize || d.Base() != tt.base {
 				t.Errorf("Size(), Base() = %d, %d, want %d, %d", d.Size(), d.Base(), tt.wantSize, tt.base)
 			}
+			if d.SectorSize() != 512 {
+				t.Errorf("SectorSize() = %d, want 512 for a regular file", d.SectorSize())
+			}
 		})
 	}
 }
