@@ -19,7 +19,10 @@ need_root
 need_cmd losetup fusermount3 setsid python3
 [[ -x $EZIO_FUSE_BIN ]] || die "ezio-fuse binary not found: $EZIO_FUSE_BIN"
 SIZE=$((64 * 1024 * 1024))
-M=$WORK_DIR/mnt
+# The AppArmor profile of fusermount3 on Ubuntu allows an unmount only
+# below $HOME, /mnt, /media, /run/user/UID and /tmp, not in WORK_DIR.
+M=$(mktemp -d /tmp/ezio-fuse-life.XXXXXX)
+UNDO+=("rmdir '$M'")
 stress_begin lifecycle
 
 gen 1 "$SIZE" "$WORK_DIR/dev.img"
