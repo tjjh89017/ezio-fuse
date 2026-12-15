@@ -72,12 +72,13 @@ wait_exit() {
 	wait "$pid" || EXIT_RC=$?
 }
 
-# new_loop FILE: attach FILE to a free loop device and print the device.
+# new_loop VAR FILE: attach FILE to a free loop device and store the device
+# in VAR. No command substitution, so that cleanup sees the device.
 new_loop() {
 	local dev
-	dev=$(losetup --find --show "$1") || die "losetup failed for $1"
+	dev=$(losetup --find --show "$2") || die "losetup failed for $2"
 	LOOPS+=("$dev")
-	echo "$dev"
+	printf -v "$1" '%s' "$dev"
 }
 
 # random_file PATH MIB: a file of random bytes.

@@ -84,7 +84,7 @@ fi
 # --- 1. Source: ext4 with fragmented files, a checksum list -------------------
 log "=== 1. source file system"
 truncate -s "${IMAGE_MIB}M" "$WORK_DIR/src.img"
-SRC_DEV=$(new_loop "$WORK_DIR/src.img")
+new_loop SRC_DEV "$WORK_DIR/src.img"
 mkfs.ext4 -F -q -b "$BLOCK_SIZE" -L e2e-src -E lazy_itable_init=0,lazy_journal_init=0 "$SRC_DEV"
 mkdir -p "$WORK_DIR/srcmnt"
 mount "$SRC_DEV" "$WORK_DIR/srcmnt"
@@ -134,7 +134,7 @@ log "opentracker on 127.0.0.1:$TRACKER_PORT, info-hash $INFO_HASH"
 log "=== 3. target device"
 random_file "$WORK_DIR/tgt.img" "$IMAGE_MIB"
 cp "$WORK_DIR/tgt.img" "$WORK_DIR/tgt.before"
-TGT_DEV=$(new_loop "$WORK_DIR/tgt.img")
+new_loop TGT_DEV "$WORK_DIR/tgt.img"
 SRC_SHA=$(dev_sha "$SRC_DEV")
 log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 

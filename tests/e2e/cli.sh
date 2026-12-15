@@ -19,13 +19,13 @@ timeout 10 "$EZIO_FUSE_BIN" --help > "$LOG_DIR/help.txt" 2>&1 || true
 MNT=$WORK_DIR/mnt
 DATA_IMG=$WORK_DIR/data.img
 random_file "$DATA_IMG" 64
-DEV=$(new_loop "$DATA_IMG")
+new_loop DEV "$DATA_IMG"
 log "data device $DEV, $(blockdev --getsize64 "$DEV") bytes"
 
 # --- 1. A block device with a mounted file system: read-write mode fails.
 log "=== 1. read-write on a mounted file system fails"
 truncate -s 32M "$WORK_DIR/fs.img"
-FS_DEV=$(new_loop "$WORK_DIR/fs.img")
+new_loop FS_DEV "$WORK_DIR/fs.img"
 mkfs.ext4 -F -q "$FS_DEV"
 mkdir -p "$WORK_DIR/fs"
 mount "$FS_DEV" "$WORK_DIR/fs"
