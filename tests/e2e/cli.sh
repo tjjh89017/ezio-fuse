@@ -16,16 +16,16 @@ need_cmd losetup mkfs.ext4 mountpoint python3 sha256sum
 # --- 0. --help and no arguments.
 rc=0
 timeout 10 "$EZIO_FUSE_BIN" --help > "$LOG_DIR/help.txt" 2> "$LOG_DIR/help.err" || rc=$?
-((rc == 0)) || die "--help exits with $rc"
-[[ -s $LOG_DIR/help.txt ]] || die "--help prints nothing on stdout"
+((rc == 0)) || fail "--help exits with $rc"
+[[ -s $LOG_DIR/help.txt ]] || fail "--help prints nothing on stdout"
 log "ok: --help exits with 0 and prints $(wc -l < "$LOG_DIR/help.txt") lines on stdout"
 rc=0
 timeout 10 "$EZIO_FUSE_BIN" > "$LOG_DIR/noargs.out" 2>&1 || rc=$?
-((rc == 2)) || die "no arguments: exit code $rc, want 2"
+((rc == 2)) || fail "no arguments: exit code $rc, want 2"
 log "ok: no arguments exit with 2"
 rc=0
 timeout 10 "$EZIO_FUSE_BIN" --ro --rw --device /dev/null "$WORK_DIR" > "$LOG_DIR/ro-rw.out" 2>&1 || rc=$?
-((rc == 2)) || die "--ro with --rw: exit code $rc, want 2"
+((rc == 2)) || fail "--ro with --rw: exit code $rc, want 2"
 log "ok: --ro with --rw is a usage error with exit code 2"
 
 MNT=$WORK_DIR/mnt
@@ -47,8 +47,8 @@ mkdir -p "$MNT"
 pid=$!
 PIDS+=("$pid")
 wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse on a mounted file system"
-((EXIT_RC != 0)) || die "ezio-fuse --rw on a mounted file system exited with 0"
-! mountpoint -q "$MNT" || die "ezio-fuse mounted a device that holds a mounted file system"
+((EXIT_RC != 0)) || fail "ezio-fuse --rw on a mounted file system exited with 0"
+! mountpoint -q "$MNT" || fail "ezio-fuse mounted a device that holds a mounted file system"
 log "ok: exit code $EXIT_RC, no mount"
 umount "$WORK_DIR/fs"
 
@@ -68,7 +68,7 @@ sha_before=$(dev_sha "$DEV")
 start_fuse ro "$DEV" "$MNT"
 python3 "$E2E_DIR/fsops.py" ro "$MNT" "$DEV"
 stop_fuse ro TERM
-[[ $(dev_sha "$DEV") == "$sha_before" ]] || die "the read-only mount changed the device"
+[[ $(dev_sha "$DEV") == "$sha_before" ]] || fail "the read-only mount changed the device"
 log "ok: device unchanged"
 
 # --- 3. Read-write mode: writes reach the device; exclusive open.
@@ -82,8 +82,8 @@ pid=$!
 PIDS+=("$pid")
 MOUNTS+=("$WORK_DIR/mnt2")
 wait_exit "$pid" "$WAIT_TIMEOUT" "second read-write ezio-fuse"
-((EXIT_RC != 0)) || die "a second read-write ezio-fuse on the same device exited with 0"
-! mountpoint -q "$WORK_DIR/mnt2" || die "a second read-write ezio-fuse mounted the same device"
+((EXIT_RC != 0)) || fail "a second read-write ezio-fuse on the same device exited with 0"
+! mountpoint -q "$WORK_DIR/mnt2" || fail "a second read-write ezio-fuse mounted the same device"
 log "ok: second read-write instance refused with exit code $EXIT_RC"
 python3 "$E2E_DIR/fsops.py" rw "$MNT" "$DEV" "$WORK_DIR/writes.json"
 stop_fuse rw INT
@@ -95,14 +95,14 @@ start_fuse busy "$DEV" "$MNT"
 exec 9< "$MNT/1000"
 kill -TERM "${FUSE_PID[busy]}"
 sleep 3
-alive "${FUSE_PID[busy]}" || die "SIGTERM on a busy mount ended the daemon"
-mountpoint -q "$MNT" || die "SIGTERM on a busy mount removed the mount"
-head -c 4096 "$MNT/2000" > /dev/null || die "the mount does not serve reads after the failed unmount"
+alive "${FUSE_PID[busy]}" || fail "SIGTERM on a busy mount ended the daemon"
+mountpoint -q "$MNT" || fail "SIGTERM on a busy mount removed the mount"
+head -c 4096 "$MNT/2000" > /dev/null || fail "the mount does not serve reads after the failed unmount"
 log "ok: daemon and mount stay after SIGTERM on a busy mount"
 exec 9<&-
 umount "$MNT"
 wait_exit "${FUSE_PID[busy]}" "$WAIT_TIMEOUT" "ezio-fuse after external umount"
-((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after an external umount"
+((EXIT_RC == 0)) || fail "ezio-fuse exited with $EXIT_RC after an external umount"
 log "ok: external umount ended the daemon with exit code 0"
 
 # --- 5. Without root: access to the loop device only by an ACL -------------
@@ -145,17 +145,17 @@ start_user_fail() {
 	pid=$!
 	PIDS+=("$pid")
 	wait_exit "$pid" "$WAIT_TIMEOUT" "ezio-fuse $name"
-	((EXIT_RC != 0)) || die "$name: ezio-fuse exited with 0, expected a failure"
+	((EXIT_RC != 0)) || fail "$name: ezio-fuse exited with 0, expected a failure"
 	log "$name: exit code $EXIT_RC: $(tr '\n' ' ' < "$LOG_DIR/fuse-$name.log" | cut -c1-300)"
-	grep -qiF "$want" "$LOG_DIR/fuse-$name.log" || die "$name: the log does not say \"$want\""
+	grep -qiF "$want" "$LOG_DIR/fuse-$name.log" || fail "$name: the log does not say \"$want\""
 }
 
 caps() {
 	grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb)' "/proc/$1/status"
 	[[ $(awk '/^CapEff/ {print $2}' "/proc/$1/status") == 0000000000000000 ]] ||
-		die "the daemon has an effective capability"
+		fail "the daemon has an effective capability"
 	[[ $(awk '/^CapPrm/ {print $2}' "/proc/$1/status") == 0000000000000000 ]] ||
-		die "the daemon has a permitted capability"
+		fail "the daemon has a permitted capability"
 }
 
 # 5a. ACL r: read-only works, read-write fails.
@@ -164,7 +164,7 @@ getfacl -p "$DEV"
 start_fuse u-ro "$DEV" "$U/m"
 caps "${FUSE_PID[u-ro]}"
 as "$USER1" head -c 1048576 "$U/m/1000" > "$WORK_DIR/u.out"
-dev_get "$DEV" 4096 1048576 | cmp - "$WORK_DIR/u.out" || die "read as $USER1"
+dev_get "$DEV" 4096 1048576 | cmp - "$WORK_DIR/u.out" || fail "read as $USER1"
 log "ok: ACL r: read-only mount as $USER1 reads the device data"
 
 # 5d. Without --allow-other no other user reads, root included.
@@ -173,7 +173,7 @@ expect_fail "Permission denied" "read by $USER2 without --allow-other" \
 	as "$USER2" head -c 1 "$U/m/1000"
 stop_fuse u-ro TERM
 start_user_fail u-rw-denied "permission denied" --rw "$U/m"
-! mountpoint -q "$U/m" || die "a mount stays after the failed start"
+! mountpoint -q "$U/m" || fail "a mount stays after the failed start"
 
 # 5b. ACL rw: read-write works, fsync works, SIGTERM and fusermount3 -u end it.
 setfacl -m "u:$USER1:rw" "$DEV"
@@ -185,14 +185,14 @@ chmod 644 "$WORK_DIR/u.data"
 start_fuse u-rw "$DEV" "$U/m" --rw
 caps "${FUSE_PID[u-rw]}"
 as "$USER1" dd if="$WORK_DIR/u.data" of="$U/m/200001" conv=notrunc,fsync status=none ||
-	die "write with fsync as $USER1"
+	fail "write with fsync as $USER1"
 stop_fuse u-rw TERM
 ref_put "$WORK_DIR/before.img" $((0x200001)) "$WORK_DIR/u.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "ACL rw: write as $USER1 reaches the device"
 start_fuse u-rw2 "$DEV" "$U/m" --rw
 as "$USER1" fusermount3 -u "$U/m"
 wait_exit "${FUSE_PID[u-rw2]}" "$WAIT_TIMEOUT" "ezio-fuse after fusermount3 -u"
-((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after fusermount3 -u"
+((EXIT_RC == 0)) || fail "ezio-fuse exited with $EXIT_RC after fusermount3 -u"
 log "ok: fusermount3 -u ends the daemon with exit code 0"
 
 # 5c. No ACL: the start fails with a clear error.
@@ -210,8 +210,8 @@ start_fuse u-ao "$DEV" "$U/m" --rw --allow-other
 gen 4343 777 "$WORK_DIR/u2.data"
 chmod 644 "$WORK_DIR/u2.data"
 as "$USER2" dd if="$WORK_DIR/u2.data" of="$U/m/300003" conv=notrunc status=none ||
-	die "write by $USER2 with --allow-other"
-as "$USER2" cat "$U/m/300003" | cmp - "$WORK_DIR/u2.data" || die "read by $USER2 with --allow-other"
+	fail "write by $USER2 with --allow-other"
+as "$USER2" cat "$U/m/300003" | cmp - "$WORK_DIR/u2.data" || fail "read by $USER2 with --allow-other"
 stop_fuse u-ao TERM
 ref_put "$WORK_DIR/before.img" $((0x300003)) "$WORK_DIR/u2.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "--allow-other: $USER2 reads and writes"
@@ -221,7 +221,7 @@ cp "$WORK_DIR/fuse.conf.orig" /etc/fuse.conf
 mkdir -p "$WORK_DIR/rootmnt"
 chmod 755 "$WORK_DIR/rootmnt"
 start_user_fail u-rootmnt "" "$WORK_DIR/rootmnt"
-! mountpoint -q "$WORK_DIR/rootmnt" || die "mounted on a mount point of root"
+! mountpoint -q "$WORK_DIR/rootmnt" || fail "mounted on a mount point of root"
 log "ok: a mount point of root fails"
 FUSE_PREFIX=()
 EZIO_FUSE_BIN=$ROOT_BIN
@@ -230,10 +230,10 @@ EZIO_FUSE_BIN=$ROOT_BIN
 log "=== 6. signals and short options"
 rc=0
 timeout 10 "$EZIO_FUSE_BIN" -h > "$LOG_DIR/help-short.txt" 2>&1 || rc=$?
-((rc == 0)) || die "-h exits with $rc"
+((rc == 0)) || fail "-h exits with $rc"
 rc=0
 timeout 10 "$EZIO_FUSE_BIN" -v > "$LOG_DIR/version.txt" 2>&1 || rc=$?
-((rc == 0)) || die "-v exits with $rc"
+((rc == 0)) || fail "-v exits with $rc"
 log "ok: -h and -v exit with 0; version: $(head -n 1 "$LOG_DIR/version.txt")"
 
 start_fuse_args short "$MNT" -d "$DEV" -w -a "$MNT"
@@ -253,8 +253,8 @@ start_fuse nohup "$DEV" "$MNT"
 FUSE_PREFIX=()
 kill -HUP "${FUSE_PID[nohup]}"
 sleep 2
-alive "${FUSE_PID[nohup]}" || die "SIGHUP ended a daemon under nohup"
-mountpoint -q "$MNT" || die "SIGHUP removed the mount of a daemon under nohup"
+alive "${FUSE_PID[nohup]}" || fail "SIGHUP ended a daemon under nohup"
+mountpoint -q "$MNT" || fail "SIGHUP removed the mount of a daemon under nohup"
 log "ok: a daemon under nohup ignores SIGHUP"
 stop_fuse nohup TERM
 
@@ -283,8 +283,8 @@ for _ in 1 2 3 4 5; do
 	kill -TERM "${FUSE_PID[burst]}" 2> /dev/null || true
 done
 wait_exit "${FUSE_PID[burst]}" "$WAIT_TIMEOUT" "ezio-fuse after a burst of SIGTERM"
-((EXIT_RC == 0)) || die "ezio-fuse exited with $EXIT_RC after a burst of SIGTERM"
-! mountpoint -q "$MNT" || die "a mount stays after a burst of SIGTERM"
+((EXIT_RC == 0)) || fail "ezio-fuse exited with $EXIT_RC after a burst of SIGTERM"
+! mountpoint -q "$MNT" || fail "a mount stays after a burst of SIGTERM"
 ref_put "$WORK_DIR/before.img" $((0x100000)) "$WORK_DIR/big.data"
 check_dev "$DEV" "$WORK_DIR/before.img" "burst of SIGTERM after a 32 MiB write"
 

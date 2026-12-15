@@ -69,7 +69,7 @@ sizes() {
 	local got
 	while read -r off len _; do
 		got=$(stat -c %s "$M/$(hx "$off")")
-		[[ $got == "$len" ]] || die "size of $(hx "$off") is $got, want $len"
+		[[ $got == "$len" ]] || fail "size of $(hx "$off") is $got, want $len"
 	done < "$WORK_DIR/$1/extents.txt"
 	log "ok: each destination file has the source length"
 }
@@ -82,7 +82,7 @@ expect_copy() {
 	if ! cmp -s "$dev" "$d/expect.img"; then
 		python3 "$FC" compare-copy "$d/extents.txt" "$d/zeros.txt" "$d/src.img" "$dev" \
 			"$d/before.img" written || true
-		die "$2: the device differs from the expected content"
+		fail "$2: the device differs from the expected content"
 	fi
 	log "ok: $2 (device equals the expected content)"
 }
@@ -110,11 +110,11 @@ rsync -a --inplace --whole-file --stats "$BIG/src/" "$M/" > "$LOG_DIR/rsync-a-2.
 n=$(transferred "$LOG_DIR/rsync-a-2.txt")
 total=$(wc -l < "$BIG/extents.txt")
 log "second -a run transferred $n of $total files"
-[[ $n == "$total" ]] || die "second -a run: expected $total transfers (mtime is not stored), got $n"
+[[ $n == "$total" ]] || fail "second -a run: expected $total transfers (mtime is not stored), got $n"
 rsync -a --inplace --whole-file --checksum --stats "$BIG/src/" "$M/" > "$LOG_DIR/rsync-a-checksum.txt"
 n=$(transferred "$LOG_DIR/rsync-a-checksum.txt")
 log "-a --checksum run transferred $n files"
-[[ $n == 0 ]] || die "-a --checksum run: expected no transfer, got $n"
+[[ $n == 0 ]] || fail "-a --checksum run: expected no transfer, got $n"
 stop_fuse r2 TERM
 expect_copy big "rsync -a, again, and with --checksum"
 
@@ -141,7 +141,7 @@ start_fuse r4 "${DEVS[big]}" "$M" --rw
 rc=0
 rsync -r --whole-file "$BIG/src/" "$M/" > "$LOG_DIR/rsync-no-inplace.txt" 2>&1 || rc=$?
 head -n 5 "$LOG_DIR/rsync-no-inplace.txt"
-((rc != 0)) || die "rsync without --inplace succeeded"
+((rc != 0)) || fail "rsync without --inplace succeeded"
 log "rsync without --inplace exits with $rc"
 stop_fuse r4 TERM
 check_dev "${DEVS[big]}" "$BIG/before.img" "rsync without --inplace leaves the device unchanged"
@@ -152,7 +152,7 @@ start_fuse r5 "${DEVS[big]}" "$M" --rw
 rc=0
 rsync -r --inplace --sparse --whole-file "$BIG/src/" "$M/" > "$LOG_DIR/rsync-sparse.txt" 2>&1 || rc=$?
 head -n 5 "$LOG_DIR/rsync-sparse.txt"
-((rc == 0)) || die "rsync --inplace --sparse exits with $rc"
+((rc == 0)) || fail "rsync --inplace --sparse exits with $rc"
 stop_fuse r5 TERM
 drop_caches
 python3 "$FC" compare-copy "$BIG/extents-sparse.txt" "$BIG/zeros.txt" "$BIG/src.img" "${DEVS[big]}" \
@@ -166,9 +166,9 @@ start_fuse r6 "${DEVS[big]}" "$M" --rw
 truncate -s 4096 "$M/3fff000"
 rsync -r --inplace --whole-file --delete -i "$BIG/src/" "$M/" > "$LOG_DIR/rsync-delete.txt"
 grep '^\*deleting' "$LOG_DIR/rsync-delete.txt" || true
-grep -qx '\*deleting *3fff000' "$LOG_DIR/rsync-delete.txt" || die "rsync --delete did not delete the extra name"
-[[ $(grep -c '^\*deleting' "$LOG_DIR/rsync-delete.txt") == 1 ]] || die "rsync --delete deleted other names"
-[[ ! -e $M/3fff000 ]] || die "the extra name stays after --delete"
+grep -qx '\*deleting *3fff000' "$LOG_DIR/rsync-delete.txt" || fail "rsync --delete did not delete the extra name"
+[[ $(grep -c '^\*deleting' "$LOG_DIR/rsync-delete.txt") == 1 ]] || fail "rsync --delete deleted other names"
+[[ ! -e $M/3fff000 ]] || fail "the extra name stays after --delete"
 log "ok: rsync --delete removes only the extra name"
 stop_fuse r6 TERM
 expect_copy big "rsync --delete"
@@ -178,7 +178,7 @@ log "=== 7. the mount as the source"
 start_fuse r7ro "${DEVS[big]}" "$M" --ro
 mkdir -p "$WORK_DIR/out-ro" "$WORK_DIR/out-r" "$WORK_DIR/out-list"
 rsync -r "$M/" "$WORK_DIR/out-ro/"
-[[ -z $(ls -A "$WORK_DIR/out-ro") ]] || die "a recursive copy from the read-only mount copied files"
+[[ -z $(ls -A "$WORK_DIR/out-ro") ]] || fail "a recursive copy from the read-only mount copied files"
 log "ok: a recursive copy from the read-only mount copies no file (readdir is empty)"
 stop_fuse r7ro TERM
 start_fuse r7 "${DEVS[big]}" "$M" --rw
@@ -190,8 +190,8 @@ done < "$BIG/extents.txt" > "$WORK_DIR/names.txt"
 rsync --files-from="$WORK_DIR/names.txt" "$M/" "$WORK_DIR/out-list/"
 rsync -r "$M/" "$WORK_DIR/out-r/"
 for f in "$BIG/src"/*; do
-	cmp "$f" "$WORK_DIR/out-list/${f##*/}" || die "--files-from copy of ${f##*/} from the mount"
-	cmp "$f" "$WORK_DIR/out-r/${f##*/}" || die "recursive copy of ${f##*/} from the mount"
+	cmp "$f" "$WORK_DIR/out-list/${f##*/}" || fail "--files-from copy of ${f##*/} from the mount"
+	cmp "$f" "$WORK_DIR/out-r/${f##*/}" || fail "recursive copy of ${f##*/} from the mount"
 done
 log "ok: --files-from and a recursive copy give each created name with its length"
 stop_fuse r7 TERM
@@ -214,7 +214,7 @@ rsync --daemon --no-detach --address=127.0.0.1 --port=8730 --config="$WORK_DIR/r
 PIDS+=("$!")
 DAEMON=$!
 daemon_up() {
-	alive "$DAEMON" || die "rsync daemon exited"
+	alive "$DAEMON" || fail "rsync daemon exited"
 	(exec 3<> /dev/tcp/127.0.0.1/8730) 2> /dev/null
 }
 wait_until 20 "rsync daemon" daemon_up

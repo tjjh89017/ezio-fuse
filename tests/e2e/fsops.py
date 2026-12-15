@@ -88,14 +88,38 @@ def common(mnt, dev, size):
 
 
 def cmd_ro(mnt, dev):
+    """The daemon refuses each change with EROFS; a seeder may open O_RDWR
+    and set the torrent size of a file."""
     size = dev_size(dev)
     common(mnt, dev, size)
     p = os.path.join(mnt, '1000')
-    expect_errno(errno.EROFS, 'open for write', open_close, p, os.O_WRONLY)
-    expect_errno(errno.EROFS, 'open for read and write', open_close, p, os.O_RDWR)
-    expect_errno(errno.EROFS, 'truncate', os.truncate, p, 10)
-    expect_errno(errno.EROFS, 'create', open_close, os.path.join(mnt, '2000'),
-                 os.O_WRONLY | os.O_CREAT)
+    for flags, what in ((os.O_WRONLY, 'O_WRONLY'), (os.O_RDWR, 'O_RDWR')):
+        fd = os.open(p, flags)
+        try:
+            expect_errno(errno.EROFS, 'write through an %s handle' % what,
+                         os.pwrite, fd, b'x', 0)
+        finally:
+            os.close(fd)
+        check(True, 'open %s succeeds' % what)
+    expect_errno(errno.EROFS, 'open with O_TRUNC', open_close, p, os.O_WRONLY | os.O_TRUNC)
+    expect_errno(errno.EROFS, 'truncate to 0', os.truncate, p, 0)
+    expect_errno(errno.EFBIG, 'truncate past the device end', os.truncate, p, size)
+    q = os.path.join(mnt, '2000')
+    os.truncate(q, 10)
+    check(os.stat(q).st_size == 10, 'truncate to 10 sets the size of 2000')
+    with open(q, 'rb') as f:
+        check(f.read() == pread_dev(dev, 0x2000, 10), 'read of 2000 stops at the new size')
+    fd = os.open(os.path.join(mnt, '3000'), os.O_WRONLY | os.O_CREAT)
+    os.close(fd)
+    check(True, 'create of a valid name opens the existing file')
+    expect_errno(errno.EEXIST, 'create with O_EXCL', open_close, os.path.join(mnt, '4000'),
+                 os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    expect_errno(errno.EROFS, 'create of malformed name zz', open_close,
+                 os.path.join(mnt, 'zz'), os.O_WRONLY | os.O_CREAT)
+    expect_errno(errno.EROFS, 'unlink', os.unlink, p)
+    expect_errno(errno.EROFS, 'mkdir of a malformed name', os.mkdir, os.path.join(mnt, 'newdir'))
+    expect_errno(errno.EROFS, 'fallocate', os.posix_fallocate,
+                 os.open(p, os.O_RDWR), 0, 4096)
     expect_errno(errno.EROFS, 'chmod', os.chmod, p, 0o600)
     expect_errno(errno.EROFS, 'chown', os.chown, p, 0, 0)
     expect_errno(errno.EROFS, 'utimens', os.utime, p, (1, 1))
@@ -161,7 +185,9 @@ def cmd_rw(mnt, dev, state):
     open_close(q, os.O_WRONLY | os.O_CREAT)
     expect_errno(errno.EPERM, 'rename', os.rename, q, os.path.join(mnt, '300000'))
     expect_errno(errno.EPERM, 'link', os.link, q, os.path.join(mnt, '400001'))
-    expect_errno(errno.EPERM, 'mkdir', os.mkdir, os.path.join(mnt, '400000'))
+    expect_errno(errno.EPERM, 'mkdir of a name nobody created', os.mkdir,
+                 os.path.join(mnt, '400000'))
+    expect_errno(errno.EEXIST, 'mkdir of a created name', os.mkdir, os.path.join(mnt, '100000'))
     # Clients set modes and times on their files; these succeed and change nothing.
     os.chmod(q, 0o600)
     os.chown(q, 0, 0)

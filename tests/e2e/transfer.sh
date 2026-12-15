@@ -194,8 +194,6 @@ write_transmission_conf() {
   "port-forwarding-enabled": false,
   "peer-port": $port,
   "peer-port-random-on-start": false,
-  "bind-address-ipv4": "127.0.0.1",
-  "bind-address-ipv6": "::1",
   "blocklist-enabled": false,
   "utp-enabled": false,
   "rpc-enabled": true,
@@ -278,6 +276,15 @@ start_client() {
 		;;
 	transmission)
 		local rpc=$((9190 + idx))
+		# Transmission 4 makes no peer or tracker connection when its bind
+		# address has no route to the internet ("Couldn't obtain source
+		# address"), so it binds to all addresses. Its query of the global
+		# address (ip4/ip6.transmissionbt.com) goes to a closed local port.
+		if ! grep -q 'ip4.transmissionbt.com' /etc/hosts; then
+			cp /etc/hosts "$WORK_DIR/hosts.orig"
+			UNDO+=("cp '$WORK_DIR/hosts.orig' /etc/hosts")
+			printf '127.0.0.1 ip4.transmissionbt.com\n::1 ip6.transmissionbt.com\n' >> /etc/hosts
+		fi
 		write_transmission_conf "$dir" "$rpc" "$port" "$target"
 		transmission-daemon -f -g "$dir" < /dev/null > "$log" 2>&1 &
 		pid=$!
@@ -397,16 +404,9 @@ log "=== 4. seeder: $SEEDER"
 if [[ $SEEDER == ezio ]]; then
 	start_client seeder ezio 1 "$SRC_DEV" seed
 else
-	if [[ $SEEDER == aria2 ]]; then
-		# aria2 opens the files read-only only when their sizes sum to the
-		# torrent length; else it opens them for write, which fails on a
-		# read-only mount. So the files are created on a read-write mount
-		# with their lengths; this changes no data.
-		start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --rw
-		python3 "$PY" truncate-files "$TORRENT" "$WORK_DIR/seed/$PART"
-	else
-		start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --ro
-	fi
+	# Transmission and aria2 open the seed files O_RDWR and set the torrent
+	# size; the read-only mount allows both and refuses every write.
+	start_fuse seeder "$SRC_DEV" "$WORK_DIR/seed/$PART" --ro
 	start_client seeder "$SEEDER" 1 "$WORK_DIR/seed" seed
 fi
 wait_client seeder

@@ -35,6 +35,14 @@ die() {
 	exit 1
 }
 
+# fail MSG: record a failed check and go on. The script exits with 1 at the
+# end and lists every failure. die is for a broken state only.
+FAILURES=()
+fail() {
+	log "FAIL: $*"
+	FAILURES+=("$*")
+}
+
 need_root() {
 	[[ $(id -u) == 0 ]] || die "run as root: loop devices and mounts need it"
 }
@@ -122,21 +130,27 @@ check_dev() {
 	if ! cmp "$1" "$2" > "$LOG_DIR/cmp.txt" 2>&1; then
 		cat "$LOG_DIR/cmp.txt"
 		cmp -l "$1" "$2" 2> /dev/null | head -n 5
-		die "after $3: the device differs from the reference"
+		fail "after $3: the device differs from the reference"
+		# The next checks compare against the present device content.
+		dd if="$1" of="$2" bs=1M status=none
+		return
 	fi
 	log "ok: $3 (device equals the reference)"
 }
 
 # expect_fail MESSAGE DESCRIPTION COMMAND...: the command must fail and
 # print MESSAGE.
+# expect_fail ERRNO_NAME DESC CMD...: CMD must fail. Messages of GNU and
+# uutils tools differ, so only the exit code counts; fsops.py checks errno.
 expect_fail() {
-	local msg=$1 desc=$2 out
+	local want=$1 desc=$2 out rc=0
 	shift 2
-	if out=$(LC_ALL=C "$@" 2>&1); then
-		die "$desc: succeeded, expected \"$msg\""
+	out=$(LC_ALL=C "$@" 2>&1) || rc=$?
+	if ((rc == 0)); then
+		fail "$desc: succeeded, expected $want"
+		return
 	fi
-	grep -qF "$msg" <<< "$out" || die "$desc: expected \"$msg\", got: $out"
-	log "ok: $desc fails: $msg"
+	log "ok: $desc fails with exit code $rc (expected $want): ${out%%$'\n'*}"
 }
 
 fuse_ready() {
@@ -194,6 +208,11 @@ dump_logs() {
 cleanup() {
 	local rc=$? i pid
 	set +e
+	if ((${#FAILURES[@]})); then
+		log "${#FAILURES[@]} check(s) failed:"
+		printf '  FAIL: %s\n' "${FAILURES[@]}"
+		((rc != 0)) || rc=1
+	fi
 	exec 9<&- 2> /dev/null
 	for pid in "${PIDS[@]}"; do
 		kill -TERM "$pid" 2> /dev/null
