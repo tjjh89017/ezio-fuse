@@ -78,6 +78,12 @@ runs:
         sudo apt-get install -y -q --no-install-recommends "${pkgs[@]}"
         # The packages start system services; the test runs its own.
         sudo systemctl stop opentracker transmission-daemon 2> /dev/null || true
+        # The AppArmor profile of transmission-daemon denies its config
+        # dir and the mount of the test, even to root; unload it.
+        for f in $(grep -l -E 'transmission-daemon' /etc/apparmor.d/* 2> /dev/null || true); do
+          echo "unload AppArmor profile $f"
+          sudo apparmor_parser -R "$f" || true
+        done
         ls -l /dev/fuse
         dpkg-query -W "${pkgs[@]}" || true
 
