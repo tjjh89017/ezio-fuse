@@ -171,24 +171,29 @@ is complete only when these steps succeed:
 ```text
 ezio-fuse --device PATH [--read-write] [--allow-other] [--debug] MOUNTPOINT
 ezio-fuse --version
+ezio-fuse --help
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--device PATH` | Block device or regular file to serve. Required. |
-| `--read-write` | Allow writes. The default is read-only, also in the kernel (`ro`). |
-| `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
+| `-d`, `--device PATH` | Block device or regular file to serve. Required. |
+| `-w`, `--read-write` | Allow writes. The default is read-only, also in the kernel (`ro`). |
+| `-a`, `--allow-other` | Let users other than the mounting user use the mount. See [Permissions](#permissions). |
 | `--debug` | Log every FUSE request. |
-| `--version` | Print the version and exit. |
+| `-v`, `--version` | Print the version and exit. |
+| `-h`, `--help` | Print the help to stdout and exit with 0. |
 
-The options come before `MOUNTPOINT`. The device size comes from
+The options come before `MOUNTPOINT`. Short options cannot be combined:
+write `-w -a`, not `-wa`. The device size comes from
 `BLKGETSIZE64` for a block device and from `stat` for a regular file. Other
 file types and a size of zero are rejected.
 
 SIGINT and SIGTERM unmount. If the mount is busy, ezio-fuse logs it and keeps
 serving; send the signal again to retry. An external `umount` also ends the
 daemon. The exit code is 0 only when the mount, the unmount and the final
-sync of the device succeeded, 1 on a failure and 2 on a usage error.
+sync of the device succeeded, 1 on a failure and 2 on a usage error. A
+usage error, also a run without arguments, prints the error and
+`Try 'ezio-fuse --help'` to stderr.
 
 ## Semantics
 

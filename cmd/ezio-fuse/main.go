@@ -41,13 +41,46 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+const helpText = `ezio-fuse shows a block device as files named by a hex byte offset, so
+that a standard BitTorrent client can seed or restore the disk directly.
+
+Usage:
+  ezio-fuse --device PATH [--read-write] [--allow-other] [--debug] MOUNTPOINT
+  ezio-fuse --version
+  ezio-fuse --help
+
+Options, before MOUNTPOINT:
+  -d, --device PATH   block device or regular file to serve (required)
+  -w, --read-write    allow writes (default: read-only)
+  -a, --allow-other   let other users use the mount (default: off)
+      --debug         log every FUSE request (default: off)
+  -v, --version       print the version and exit
+  -h, --help          print this help and exit
+
+Names: MOUNTPOINT/20000 starts at byte 0x20000 of the device and ends at
+the device end. Any hex name works, with any zero padding: 0, 00, 1A.
+
+Examples:
+  sudo ezio-fuse --device /dev/sda1 /mnt/ezio/sda1              # seed
+  sudo ezio-fuse --device /dev/sdb1 --read-write /mnt/ezio/sda1  # restore
+  sudo umount /mnt/ezio/sda1             # unmount; or Ctrl-C, SIGTERM
+
+Exit codes:
+  0  mounted, unmounted and the device synced
+  1  error, for example a failed device sync: restore the disk again
+  2  usage error
+
+https://github.com/tjjh89017/ezio-fuse
+`
+
 func run(args []string, stdout, stderr io.Writer) int {
-	line, err := parseArgs(args, stderr)
+	line, err := parseArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
+		_, _ = io.WriteString(stdout, helpText)
 		return exitOK
 	}
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "ezio-fuse: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "ezio-fuse: %v\nTry 'ezio-fuse --help'\n", err)
 		return exitUsage
 	}
 	if line.version {
@@ -65,20 +98,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return serve(line, logger)
 }
 
-func parseArgs(args []string, stderr io.Writer) (commandLine, error) {
-	var line commandLine
+// newFlagSet defines the flags into line. helpText lists them; a test keeps
+// the two in step.
+func newFlagSet(line *commandLine) *flag.FlagSet {
 	flags := flag.NewFlagSet("ezio-fuse", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	flags.StringVar(&line.device, "device", "", "block device or regular file to serve (required)")
-	flags.BoolVar(&line.readWrite, "read-write", false, "allow writes; the default is read-only")
-	flags.BoolVar(&line.allowOther, "allow-other", false, "let users other than the mounting user access the mount")
-	flags.BoolVar(&line.debug, "debug", false, "log every FUSE request")
-	flags.BoolVar(&line.version, "version", false, "print the version and exit")
-	flags.Usage = func() {
-		_, _ = fmt.Fprintf(stderr, "Usage: ezio-fuse --device PATH [--read-write] [--allow-other] [--debug] MOUNTPOINT\n"+
-			"       ezio-fuse --version\n\nOptions:\n")
-		flags.PrintDefaults()
+	// run prints the help text and the errors itself.
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
+	// A short name shares the variable of its long name. --debug has none:
+	// -d is the device, and a mistake there must not pass silently.
+	// -h and --help are built into the flag package.
+	for _, name := range []string{"d", "device"} {
+		flags.StringVar(&line.device, name, "", "block device or regular file to serve")
 	}
+	for _, name := range []string{"w", "read-write"} {
+		flags.BoolVar(&line.readWrite, name, false, "allow writes")
+	}
+	for _, name := range []string{"a", "allow-other"} {
+		flags.BoolVar(&line.allowOther, name, false, "let other users use the mount")
+	}
+	for _, name := range []string{"v", "version"} {
+		flags.BoolVar(&line.version, name, false, "print the version and exit")
+	}
+	flags.BoolVar(&line.debug, "debug", false, "log every FUSE request")
+	return flags
+}
+
+func parseArgs(args []string) (commandLine, error) {
+	var line commandLine
+	flags := newFlagSet(&line)
 	if err := flags.Parse(args); err != nil {
 		return line, err
 	}
@@ -86,11 +134,9 @@ func parseArgs(args []string, stderr io.Writer) (commandLine, error) {
 		return line, nil
 	}
 	if line.device == "" {
-		flags.Usage()
 		return line, errors.New("--device is required")
 	}
 	if flags.NArg() != 1 {
-		flags.Usage()
 		return line, errors.New("exactly one MOUNTPOINT is required, after the options")
 	}
 	line.mountpoint = flags.Arg(0)
