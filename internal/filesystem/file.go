@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+package filesystem
+
+import (
+	"context"
+	"sync/atomic"
+	"syscall"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
+)
+
+// fileNode is the file whose data starts at byte off of the device.
+// Physical offset = off + file offset.
+//
+// Clients use byte ranges of different files that do not overlap, so the
+// data path takes no lock. A name has no length, so this cannot be checked.
+type fileNode struct {
+	fs.Inode
+	filesystem *FS
+	off        int64
+	size       *atomic.Int64
+}
+
+var (
+	_ fs.NodeGetattrer = (*fileNode)(nil)
+	_ fs.NodeSetattrer = (*fileNode)(nil)
+	_ fs.NodeOpener    = (*fileNode)(nil)
+	_ fs.NodeReader    = (*fileNode)(nil)
+	_ fs.NodeWriter    = (*fileNode)(nil)
+	_ fs.NodeFsyncer   = (*fileNode)(nil)
+	_ fs.NodeAllocater = (*fileNode)(nil)
+	_ fs.NodeStatfser  = (*fileNode)(nil)
+	_ fs.NodeAccesser  = (*fileNode)(nil)
+)
+
+func (n *fileNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	n.filesystem.fileAttributes(n.off, n.size.Load(), &out.Attr)
+	return 0
+}
+
+// Setattr records the virtual size and ignores every other attribute.
+func (n *fileNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if n.filesystem.readOnly {
+		return syscall.EROFS
+	}
+	if size, hasSize := in.GetSize(); hasSize {
+		// A disk range cannot shrink or grow and is not zeroed. The size is
+		// still kept: i_size stops the kernel from writing a mapped page past
+		// the extent end, and stat must show the size that the client set.
+		newSize, ok := toInt64(size)
+		if !ok || newSize > n.filesystem.limit(n.off) {
+			return syscall.EFBIG
+		}
+		n.size.Store(newSize)
+	}
+	// Mode, owner and times: the file is only a range of the disk, so there
+	// is no place to store them. The reply shows the unchanged attributes.
+	n.filesystem.fileAttributes(n.off, n.size.Load(), &out.Attr)
+	return 0
+}
+
+// Open keeps the page cache: the daemon is the only writer.
+func (n *fileNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if n.filesystem.readOnly && flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+		return nil, 0, syscall.EROFS
+	}
+	return nil, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+// Read clamps to the virtual size. The data comes from the device fd, which
+// go-fuse can splice into the reply.
+func (n *fileNode) Read(_ context.Context, _ fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if off < 0 {
+		return nil, syscall.EINVAL
+	}
+	size := min(n.size.Load(), n.filesystem.limit(n.off))
+	if off >= size {
+		return fuse.ReadResultData(nil), 0
+	}
+	count := min(int64(len(dest)), size-off)
+	return fuse.ReadResultFd(n.filesystem.device.Fd(), n.off+off, int(count)), 0
+}
+
+// Write rejects a write that crosses the device end with ENOSPC before it
+// writes any byte. A write past the virtual size grows it.
+func (n *fileNode) Write(_ context.Context, _ fs.FileHandle, data []byte, off int64) (uint32, syscall.Errno) {
+	if n.filesystem.readOnly {
+		return 0, syscall.EROFS
+	}
+	if off < 0 {
+		return 0, syscall.EINVAL
+	}
+	end, ok := addInt64(off, int64(len(data)))
+	if !ok {
+		return 0, syscall.ENOSPC
+	}
+	if end > n.filesystem.limit(n.off) {
+		return 0, syscall.ENOSPC
+	}
+	written, err := n.filesystem.device.WriteAt(data, n.off+off)
+	if err != nil {
+		return 0, toErrno(err)
+	}
+	growSize(n.size, end)
+	return uint32(written), 0
+}
+
+func (n *fileNode) Fsync(context.Context, fs.FileHandle, uint32) syscall.Errno {
+	return toErrno(n.filesystem.device.Sync())
+}
+
+// Allocate accepts mode 0 and KEEP_SIZE inside the device and never writes.
+func (n *fileNode) Allocate(_ context.Context, _ fs.FileHandle, off, size uint64, mode uint32) syscall.Errno {
+	if n.filesystem.readOnly {
+		return syscall.EROFS
+	}
+	// Punch hole and zero range would promise zeros, which are not written.
+	if mode&^unix.FALLOC_FL_KEEP_SIZE != 0 {
+		return syscall.EOPNOTSUPP
+	}
+	start, startOK := toInt64(off)
+	length, lengthOK := toInt64(size)
+	end, endOK := addInt64(start, length)
+	if !startOK || !lengthOK || !endOK || end > n.filesystem.limit(n.off) {
+		return syscall.ENOSPC
+	}
+	// The space always exists on the disk, so there is nothing to reserve.
+	// Mode 0 can only grow the virtual size.
+	if mode == 0 {
+		growSize(n.size, end)
+	}
+	return 0
+}
+
+func (n *fileNode) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errno {
+	n.filesystem.statfs(out)
+	return 0
+}
+
+func (n *fileNode) Access(_ context.Context, mask uint32) syscall.Errno {
+	return n.filesystem.access(mask, false)
+}

@@ -70,7 +70,7 @@ func TestOpen(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open() error = %v", err)
 			}
-			defer d.Close()
+			defer func() { _ = d.Close() }()
 			if d.Size() != tt.wantSize {
 				t.Errorf("Size() = %d, want %d", d.Size(), tt.wantSize)
 			}
@@ -110,7 +110,7 @@ func TestWriteAt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer d.Close()
+			defer func() { _ = d.Close() }()
 
 			n, err := d.WriteAt(tt.data, tt.off)
 			if tt.wantErr != nil {
@@ -152,11 +152,37 @@ func TestWriteAtReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	if _, err := d.WriteAt([]byte{1}, 0); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("WriteAt() on a read-only device: error = %v, want EBADF", err)
 	}
 	if err := d.Sync(); err != nil {
 		t.Fatalf("Sync() on a read-only device: error = %v", err)
+	}
+}
+
+func TestSyncKeepsFirstError(t *testing.T) {
+	d, err := Open(writeFile(t, 4096), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	results := []error{unix.EINTR, nil, unix.EIO, nil, unix.ENOSPC, nil}
+	calls := 0
+	d.fsync = func(int) error {
+		err := results[calls]
+		calls++
+		return err
+	}
+	// EINTR -> retry -> success; then EIO is kept for every later call.
+	want := []error{nil, unix.EIO, unix.EIO, unix.EIO, unix.EIO}
+	for i, w := range want {
+		if err := d.Sync(); !errors.Is(err, w) {
+			t.Fatalf("Sync() call %d = %v, want %v", i, err, w)
+		}
+	}
+	if calls != len(results) {
+		t.Errorf("fsync called %d times, want %d: each Sync must still sync", calls, len(results))
 	}
 }

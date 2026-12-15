@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,17 +30,25 @@ type Device struct {
 	size     int64
 	block    bool
 	writable bool
+	// fsync is unix.Fsync, and a test replaces it.
+	fsync func(fd int) error
+
+	syncMu sync.Mutex
+	// syncErr is the first failed sync. Linux reports a writeback error to
+	// each open file description once, so a client fsync can take it and a
+	// later sync would succeed although data is lost.
+	syncErr error
 }
 
 // Open opens path for reading, or for reading and writing when writable is
 // set. A block device opened for writing gets O_EXCL, so the kernel refuses
 // it while a filesystem on it is mounted, and refuses a later mount of it.
 func Open(path string, writable bool) (*Device, error) {
-	st, err := os.Stat(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	block, err := deviceKind(path, st.Mode())
+	block, err := deviceKind(path, info.Mode())
 	if err != nil {
 		return nil, err
 	}
@@ -66,11 +75,11 @@ func Open(path string, writable bool) (*Device, error) {
 
 func newDevice(file *os.File, path string, block, writable bool) (*Device, error) {
 	// The path can change between stat and open, so check the opened file.
-	st, err := file.Stat()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	openedBlock, err := deviceKind(path, st.Mode())
+	openedBlock, err := deviceKind(path, info.Mode())
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +88,7 @@ func newDevice(file *os.File, path string, block, writable bool) (*Device, error
 	}
 
 	fd := int(file.Fd())
-	size := st.Size()
+	size := info.Size()
 	if block {
 		n, err := unix.IoctlGetUint64(fd, unix.BLKGETSIZE64)
 		if err != nil {
@@ -101,6 +110,7 @@ func newDevice(file *os.File, path string, block, writable bool) (*Device, error
 		size:     size,
 		block:    block,
 		writable: writable,
+		fsync:    unix.Fsync,
 	}, nil
 }
 
@@ -164,14 +174,19 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 }
 
 // Sync flushes written data to stable storage. For a block device this also
-// sends a cache flush to the disk.
+// sends a cache flush to the disk. After one sync failed, every later Sync
+// still syncs but returns that first error.
 func (d *Device) Sync() error {
-	for {
-		err := unix.Fsync(d.fd)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
+	err := d.fsync(d.fd)
+	for errors.Is(err, unix.EINTR) {
+		err = d.fsync(d.fd)
 	}
+	d.syncMu.Lock()
+	defer d.syncMu.Unlock()
+	if d.syncErr == nil {
+		d.syncErr = err
+	}
+	return d.syncErr
 }
 
 // Close closes the device. It does not sync.
