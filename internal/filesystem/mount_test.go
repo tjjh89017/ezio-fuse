@@ -496,6 +496,9 @@ func TestMountedDeviceEnd(t *testing.T) {
 	}
 }
 
+// TestMountedReadOnly checks that the daemon, not the kernel, enforces a
+// read-only mount: a seeder may open O_RDWR and set the file size, and every
+// other change gives EROFS without a byte reaching the device.
 func TestMountedReadOnly(t *testing.T) {
 	m := mount(t, true)
 	path := m.path("1000")
@@ -507,38 +510,73 @@ func TestMountedReadOnly(t *testing.T) {
 		t.Error("read-only read returned wrong data")
 	}
 
+	for _, flags := range []int{os.O_WRONLY, os.O_RDWR} {
+		f, err := os.OpenFile(path, flags, 0)
+		if err != nil {
+			t.Errorf("open %#o: %v", flags, err)
+			continue
+		}
+		_ = f.Close()
+	}
+
+	// Transmission sets the torrent size of a larger file, also to seed.
+	f, err := os.OpenFile(m.path("2000"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(100); err != nil {
+		t.Errorf("ftruncate to 100: %v", err)
+	}
+	_ = f.Close()
+	if size := stat(t, m.path("2000")).Size; size != 100 {
+		t.Errorf("size after ftruncate = %d, want 100", size)
+	}
+	if got, err := os.ReadFile(m.path("02000")); err != nil || !bytes.Equal(got, m.data[0x2000:0x2000+100]) {
+		t.Errorf("read after ftruncate: %d bytes, %v", len(got), err)
+	}
+
+	writable, err := os.OpenFile(m.path("4000"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writable.Close() }()
+	fd := int(writable.Fd())
+
 	tests := []struct {
 		name string
 		op   func() error
 	}{
-		{name: "open write", op: func() error {
-			f, err := os.OpenFile(path, os.O_WRONLY, 0)
-			if err == nil {
-				_ = f.Close()
-			}
-			return err
-		}},
 		{name: "open truncate", op: func() error {
-			f, err := os.OpenFile(path, os.O_RDONLY|os.O_TRUNC, 0)
+			f, err := os.OpenFile(m.path("3000"), os.O_RDWR|os.O_TRUNC, 0)
 			if err == nil {
 				_ = f.Close()
 			}
 			return err
 		}},
-		{name: "create", op: func() error {
+		{name: "create malformed", op: func() error {
 			f, err := os.OpenFile(m.path("zz"), os.O_CREATE|os.O_WRONLY, 0o644)
 			if err == nil {
 				_ = f.Close()
 			}
 			return err
 		}},
-		{name: "truncate", op: func() error { return os.Truncate(path, 1) }},
+		{name: "truncate to zero", op: func() error { return os.Truncate(path, 0) }},
+		{name: "write", op: func() error {
+			_, err := writable.WriteAt(bytes.Repeat([]byte{0xee}, 4096), 0)
+			return err
+		}},
+		{name: "fallocate", op: func() error { return unix.Fallocate(fd, 0, 0, 4096) }},
+		{name: "fallocate keep size", op: func() error { return unix.Fallocate(fd, unix.FALLOC_FL_KEEP_SIZE, 0, 4096) }},
 		{name: "unlink", op: func() error { return syscall.Unlink(path) }},
 		{name: "rename", op: func() error { return syscall.Rename(path, m.path("2000")) }},
 		{name: "mkdir", op: func() error { return syscall.Mkdir(m.path("zz"), 0o755) }},
 		{name: "symlink", op: func() error { return syscall.Symlink("1000", m.path("zz")) }},
+		{name: "link", op: func() error { return syscall.Link(path, m.path("zz")) }},
+		{name: "mknod", op: func() error { return syscall.Mknod(m.path("zz"), syscall.S_IFIFO|0o644, 0) }},
 		{name: "chmod", op: func() error { return syscall.Chmod(path, 0o600) }},
+		{name: "chown", op: func() error { return syscall.Chown(path, os.Getuid(), os.Getgid()) }},
 		{name: "utimens", op: func() error { return unix.UtimesNano(path, make([]unix.Timespec, 2)) }},
+		{name: "access write", op: func() error { return unix.Access(path, unix.W_OK) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -547,17 +585,28 @@ func TestMountedReadOnly(t *testing.T) {
 			}
 		})
 	}
+	// A failed write must not leave its bytes in the page cache.
+	if got, err := os.ReadFile(m.path("4000")); err != nil || !bytes.Equal(got[:4096], m.data[0x4000:0x4000+4096]) {
+		t.Errorf("read after a failed write shows other data: %v", err)
+	}
 
-	var st unix.Statfs_t
-	if err := unix.Statfs(m.dir, &st); err != nil {
+	mapped, err := os.OpenFile(m.path("5000"), os.O_RDWR, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Flags&unix.ST_RDONLY == 0 {
-		t.Error("statfs does not report a read-only mount")
+	defer func() { _ = mapped.Close() }()
+	mem, err := unix.Mmap(int(mapped.Fd()), 0, 8192, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("mmap: %v", err)
 	}
-	if err := unix.Access(path, unix.W_OK); !errors.Is(err, syscall.EROFS) {
-		t.Errorf("access(W_OK) = %v, want EROFS", err)
+	copy(mem, bytes.Repeat([]byte{0x77}, 8192))
+	if err := unix.Msync(mem, unix.MS_SYNC); err == nil {
+		t.Error("msync of a shared write on a read-only mount succeeded")
 	}
+	if err := unix.Munmap(mem); err != nil {
+		t.Fatalf("munmap: %v", err)
+	}
+
 	m.checkBacking(t, m.data)
 }
 

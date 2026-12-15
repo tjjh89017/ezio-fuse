@@ -106,8 +106,10 @@ func (f *FS) Mount(mountpoint string) (*fuse.Server, error) {
 			MaxWrite: fuse.MAX_KERNEL_WRITE,
 			// No xattrs saves a getxattr round trip on each write.
 			DisableXAttrs: true,
-			// Mount directly when root, else fall back to fusermount.
+			// Mount directly when root, else fall back to fusermount. Both
+			// paths get nosuid and nodev.
 			DirectMount: true,
+			Options:     []string{"nosuid", "nodev"},
 			Debug:       f.config.Debug,
 		},
 		AttrTimeout: &timeout,
@@ -118,8 +120,9 @@ func (f *FS) Mount(mountpoint string) (*fuse.Server, error) {
 		// The names never change, so the kernel can keep every entry.
 		options.EntryTimeout = &timeout
 		options.NegativeTimeout = &timeout
-		options.Options = []string{"ro"}
-		options.DirectMountFlags = syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_RDONLY
+		// No ro mount option: the kernel would refuse O_RDWR, and a seeder
+		// such as Transmission opens O_RDWR to set the file size. The daemon
+		// refuses each change, and the device fd is O_RDONLY.
 	} else {
 		// Create and unlink change names, and one unlink removes every
 		// spelling of an offset, so the kernel must ask each time.

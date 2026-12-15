@@ -43,10 +43,15 @@ func (n *fileNode) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut
 
 // Setattr records the virtual size and ignores every other attribute.
 func (n *fileNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	size, hasSize := in.GetSize()
 	if n.filesystem.readOnly {
-		return syscall.EROFS
+		// A seeder may set the torrent size, which only hides the tail of
+		// this inode. Size 0 would hide all data and serves only a writer.
+		if !hasSize || size == 0 {
+			return syscall.EROFS
+		}
 	}
-	if size, hasSize := in.GetSize(); hasSize {
+	if hasSize {
 		// The disk is not zeroed: the client writes each byte that matters,
 		// so zeros would be written one time too many. The size is kept,
 		// because i_size stops mmap writeback past the extent end, and stat
@@ -63,11 +68,9 @@ func (n *fileNode) Setattr(_ context.Context, _ fs.FileHandle, in *fuse.SetAttrI
 	return 0
 }
 
-// Open keeps the page cache: the daemon is the only writer.
-func (n *fileNode) Open(_ context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	if n.filesystem.readOnly && flags&syscall.O_ACCMODE != syscall.O_RDONLY {
-		return nil, 0, syscall.EROFS
-	}
+// Open keeps the page cache: the daemon is the only writer. A read-only
+// mount allows O_RDWR too, because each write fails with EROFS later.
+func (n *fileNode) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	return nil, fuse.FOPEN_KEEP_CACHE, 0
 }
 

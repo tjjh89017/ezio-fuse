@@ -126,7 +126,14 @@ func TestSetattr(t *testing.T) {
 		{name: "utimens is a no-op", in: fuse.SetAttrIn{Valid: fuse.FATTR_ATIME | fuse.FATTR_MTIME, Mtime: 1}, wantSize: limit},
 		{name: "touch is a no-op", in: fuse.SetAttrIn{Valid: fuse.FATTR_MTIME | fuse.FATTR_MTIME_NOW}, wantSize: limit},
 		{name: "size with chmod", in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE | fuse.FATTR_MODE, Size: 1, Mode: 0o600}, wantSize: 1},
-		{name: "read-only size", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE, Size: 1}, wantErrno: syscall.EROFS},
+		{name: "read-only shrink", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE, Size: 1}, wantSize: 1},
+		{name: "read-only device end", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE, Size: limit}, wantSize: limit},
+		{name: "read-only zero", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE, Size: 0}, wantErrno: syscall.EROFS},
+		{
+			name: "read-only past device end", readOnly: true,
+			in: fuse.SetAttrIn{Valid: fuse.FATTR_SIZE, Size: limit + 1}, wantErrno: syscall.EFBIG,
+		},
+		{name: "read-only touch", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_MTIME | fuse.FATTR_MTIME_NOW}, wantErrno: syscall.EROFS},
 		{name: "read-only chmod", readOnly: true, in: fuse.SetAttrIn{Valid: fuse.FATTR_MODE, Mode: 0o600}, wantErrno: syscall.EROFS},
 	}
 	for _, tt := range tests {
@@ -298,6 +305,16 @@ func TestRead(t *testing.T) {
 				t.Error("Read() returned wrong data")
 			}
 		})
+	}
+}
+
+func TestOpenReadOnly(t *testing.T) {
+	filesystem, _, _ := newTestFS(t, true)
+	n := filesystem.node(filesystem.readOnlyFile(0))
+	for _, flags := range []uint32{syscall.O_RDONLY, syscall.O_WRONLY, syscall.O_RDWR} {
+		if _, fuseFlags, errno := n.Open(t.Context(), flags); errno != 0 || fuseFlags&fuse.FOPEN_KEEP_CACHE == 0 {
+			t.Errorf("Open(%#o) = %#x, %v, want KEEP_CACHE and success", flags, fuseFlags, errno)
+		}
 	}
 }
 
