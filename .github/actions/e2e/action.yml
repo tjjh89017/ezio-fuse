@@ -69,7 +69,7 @@ runs:
           http) pkgs+=(wget curl aria2) ;;
         esac
         if [ "$SUITE" = transfer ]; then
-          pkgs+=(partclone opentracker python3-libtorrent)
+          pkgs+=(partclone opentracker python3-libtorrent fdisk)
           case " $SEEDER $LEECHER " in *" transmission "*)
             pkgs+=(transmission-daemon) ;; esac
           case " $SEEDER $LEECHER " in *" qbittorrent "*)
