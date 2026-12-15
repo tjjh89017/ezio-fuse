@@ -72,6 +72,11 @@ without it, and fail instead when `CI` is set.
 - Rebase only; no merge commits.
 - Never `git add -A` or `git add .`; add explicit paths.
 - Reference issues with `Refs #N`, not `Closes #N`.
+- Python: packages come from apt (for example python3-libtorrent). If apt
+  has no usable version of a package, use uv. Never use pip. Scripts that
+  need only the standard library run with python3.
+- Shell scripts in `tests/e2e` start with `#!/usr/bin/env bash` and
+  `set -euo pipefail` and must pass shellcheck.
 
 ## How CI tests it
 
