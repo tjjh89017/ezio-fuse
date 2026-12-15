@@ -1,0 +1,169 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # Weekly run against the newest Go, EZIO master and runner packages.
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "stable"
+  APP: "ezio-fuse"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/lint
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+  build:
+    name: Build (linux/${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs:
+      - lint
+      - test
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        id: build
+        uses: ./.github/actions/build
+        with:
+          os: linux
+          arch: ${{ matrix.arch }}
+          app-name: ${{ env.APP }}
+          go-version: ${{ env.GO_VERSION }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.binary-name }}
+          path: ${{ steps.build.outputs.binary-name }}
+          if-no-files-found: error
+
+  # One stable check for the whole build matrix, so that the ruleset
+  # requires Build once instead of each cell.
+  build-required:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: build
+    if: always()
+    steps:
+      - name: All build cells passed
+        env:
+          RESULT: ${{ needs.build.result }}
+        run: |
+          echo "build: $RESULT"
+          [ "$RESULT" = "success" ]
+
+  # Modes, error codes, exclusive open and the stop paths of the daemon, with
+  # the binary of the build stage on a loop device.
+  e2e-cli:
+    name: E2E CLI (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    needs: build-required
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-26.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e
+        with:
+          suite: cli
+          arch: ${{ matrix.arch }}
+          logs-name: e2e-logs-cli-${{ matrix.arch }}
+
+  # Restore of a partclone torrent from a seeder to a leecher on 127.0.0.1.
+  # A client other than ezio works through ezio-fuse; ezio is native EZIO
+  # on the raw device. With 1 KiB ext4 blocks, extents and gaps end inside
+  # a 4 KiB page, which catches page-sized write-back of mmap clients.
+  e2e-transfer:
+    name: E2E transfer (${{ matrix.seeder }} -> ${{ matrix.leecher }}, ${{ matrix.block-size }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: build-required
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 4096 }
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024 }
+          - { seeder: transmission, leecher: transmission, block-size: 4096 }
+          - { seeder: transmission, leecher: transmission, block-size: 1024 }
+          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }
+          - { seeder: qbittorrent, leecher: qbittorrent, block-size: 1024 }
+          - { seeder: transmission, leecher: qbittorrent, block-size: 4096 }
+          - { seeder: ezio, leecher: libtorrent, block-size: 4096 }
+          - { seeder: ezio, leecher: libtorrent, block-size: 1024 }
+          - { seeder: libtorrent, leecher: ezio, block-size: 4096 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e
+        with:
+          suite: transfer
+          arch: amd64
+          seeder: ${{ matrix.seeder }}
+          leecher: ${{ matrix.leecher }}
+          block-size: ${{ matrix.block-size }}
+          logs-name: e2e-logs-${{ matrix.seeder }}-${{ matrix.leecher }}-${{ matrix.block-size }}
+
+  # One stable check the ruleset can require for every e2e cell.
+  e2e-required:
+    name: E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - e2e-cli
+      - e2e-transfer
+    if: always()
+    steps:
+      - name: All e2e cells passed
+        env:
+          CLI: ${{ needs.e2e-cli.result }}
+          TRANSFER: ${{ needs.e2e-transfer.result }}
+        run: |
+          echo "e2e-cli: $CLI"
+          echo "e2e-transfer: $TRANSFER"
+          [ "$CLI" = "success" ]
+          [ "$TRANSFER" = "success" ]

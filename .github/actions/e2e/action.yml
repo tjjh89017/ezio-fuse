@@ -1,0 +1,135 @@
+name: 'E2E'
+description: 'Run an end-to-end test of ezio-fuse on loop devices'
+
+inputs:
+  suite:
+    description: 'cli or transfer'
+    required: true
+  arch:
+    description: 'Architecture of the ezio-fuse build artifact'
+    required: true
+  seeder:
+    description: 'transfer: libtorrent, transmission, qbittorrent or ezio'
+    required: false
+    default: ''
+  leecher:
+    description: 'transfer: libtorrent, transmission, qbittorrent or ezio'
+    required: false
+    default: ''
+  block-size:
+    description: 'transfer: ext4 block size of the source, 1024 or 4096'
+    required: false
+    default: '4096'
+  logs-name:
+    description: 'Name of the log artifact'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Download ezio-fuse
+      uses: actions/download-artifact@v8
+      with:
+        name: ezio-fuse-linux-${{ inputs.arch }}
+        path: ${{ runner.temp }}/dist
+
+    - name: Install packages
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        SEEDER: ${{ inputs.seeder }}
+        LEECHER: ${{ inputs.leecher }}
+      run: |
+        set -euo pipefail
+        pkgs=(e2fsprogs fuse3 python3)
+        if [ "$SUITE" = transfer ]; then
+          pkgs+=(partclone opentracker python3-libtorrent)
+          case " $SEEDER $LEECHER " in *" transmission "*)
+            pkgs+=(transmission-daemon) ;; esac
+          case " $SEEDER $LEECHER " in *" qbittorrent "*)
+            pkgs+=(qbittorrent-nox) ;; esac
+          # Build and run dependencies of EZIO, as its loopback CI has them.
+          case " $SEEDER $LEECHER " in *" ezio "*)
+            pkgs+=(build-essential cmake make libssl-dev libgrpc-dev libgrpc++-dev
+              libprotobuf-dev protobuf-compiler-grpc libtorrent-rasterbar-dev
+              libboost-program-options-dev libspdlog-dev python3-grpcio
+              python3-grpc-tools) ;; esac
+        fi
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends "${pkgs[@]}"
+        # The packages start system services; the test runs its own.
+        sudo systemctl stop opentracker transmission-daemon 2> /dev/null || true
+        ls -l /dev/fuse
+        cat /etc/os-release | grep PRETTY_NAME
+        dpkg-query -W "${pkgs[@]}" || true
+
+    # The torrent maker of Clonezilla and the EZIO peer come from EZIO master.
+    - name: Check out EZIO
+      if: inputs.suite == 'transfer'
+      uses: actions/checkout@v7
+      with:
+        repository: tjjh89017/ezio
+        ref: master
+        path: .e2e/ezio
+        persist-credentials: false
+
+    - name: EZIO cache key
+      id: ezio-key
+      if: inputs.suite == 'transfer' && (inputs.seeder == 'ezio' || inputs.leecher == 'ezio')
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha=$(git -C .e2e/ezio rev-parse HEAD)
+        echo "EZIO master $sha"
+        # The binary links the system libraries, so the runner image is in the key.
+        echo "key=ezio-${ImageOS}-${ImageVersion}-${RUNNER_ARCH}-${sha}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache EZIO
+      id: ezio-cache
+      if: steps.ezio-key.outputs.key != ''
+      uses: actions/cache@v6
+      with:
+        path: .e2e/ezio-bin
+        key: ${{ steps.ezio-key.outputs.key }}
+
+    - name: Build EZIO
+      if: steps.ezio-key.outputs.key != '' && steps.ezio-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmake -S .e2e/ezio -B .e2e/ezio-build -DCMAKE_BUILD_TYPE=Release
+        cmake --build .e2e/ezio-build -j"$(nproc)"
+        mkdir -p .e2e/ezio-bin
+        cp .e2e/ezio-build/ezio .e2e/ezio-bin/ezio
+
+    - name: Run the test
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        ARCH: ${{ inputs.arch }}
+        SEEDER: ${{ inputs.seeder }}
+        LEECHER: ${{ inputs.leecher }}
+        BLOCK_SIZE: ${{ inputs.block-size }}
+      run: |
+        set -euo pipefail
+        bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
+        chmod +x "$bin"
+        export EZIO_FUSE_BIN="$bin"
+        export LOG_DIR="$RUNNER_TEMP/e2e-logs"
+        export EZIO_SRC="$GITHUB_WORKSPACE/.e2e/ezio"
+        export EZIO_BIN="$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio"
+        export BLOCK_SIZE
+        case "$SUITE" in
+          cli) sudo -E env "PATH=$PATH" bash tests/e2e/cli.sh ;;
+          transfer) sudo -E env "PATH=$PATH" bash tests/e2e/transfer.sh "$SEEDER" "$LEECHER" ;;
+          *) echo "unknown suite: $SUITE"; exit 1 ;;
+        esac
+
+    - name: Upload logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.logs-name }}
+        path: ${{ runner.temp }}/e2e-logs
+        retention-days: 7
+        if-no-files-found: warn

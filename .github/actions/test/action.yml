@@ -1,0 +1,42 @@
+name: 'Test'
+description: 'Run the Go tests as root, so that the FUSE mount tests run'
+
+inputs:
+  go-version:
+    description: 'Go version for setup-go'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version: ${{ inputs.go-version }}
+        check-latest: true
+
+    # The mount tests fail in CI when /dev/fuse is missing, so show it.
+    - name: Install FUSE
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends fuse3
+        ls -l /dev/fuse
+
+    # Root runs the mount tests. sudo -E env "PATH=$PATH" because the
+    # secure_path of sudo drops the Go that setup-go put on PATH.
+    - name: Test
+      shell: bash
+      run: sudo -E env "PATH=$PATH" make test
+
+    # go under sudo leaves root-owned files in the build cache and the
+    # workspace; give them back so that the cache save and cleanup work.
+    - name: Fix ownership
+      if: always()
+      shell: bash
+      run: |
+        for dir in "$HOME/.cache/go-build" "$HOME/go" "$GITHUB_WORKSPACE"; do
+          if [ -d "$dir" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$dir"
+          fi
+        done

@@ -1,0 +1,65 @@
+name: 'Build'
+description: 'Build a static ezio-fuse binary for one OS and architecture'
+
+inputs:
+  os:
+    description: 'Target OS (GOOS)'
+    required: true
+  arch:
+    description: 'Target architecture (GOARCH)'
+    required: true
+  app-name:
+    description: 'Application name'
+    required: true
+  go-version:
+    description: 'Go version for setup-go'
+    required: true
+  tag:
+    description: 'Tag to append to the binary name'
+    required: false
+    default: ''
+
+outputs:
+  binary-name:
+    description: 'Name of the built binary'
+    value: ${{ steps.build-info.outputs.binary-name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set build info
+      id: build-info
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.app-name }}
+        TARGET_OS: ${{ inputs.os }}
+        TARGET_ARCH: ${{ inputs.arch }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        BINARY_NAME="${APP_NAME}-${TARGET_OS}-${TARGET_ARCH}"
+        if [ -n "$TAG" ]; then
+          BINARY_NAME="${BINARY_NAME}-${TAG}"
+        fi
+        echo "binary-name=$BINARY_NAME" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/setup-go@v7
+      with:
+        go-version: ${{ inputs.go-version }}
+        check-latest: true
+
+    - name: Build
+      shell: bash
+      env:
+        GOOS: ${{ inputs.os }}
+        GOARCH: ${{ inputs.arch }}
+        BINARY_NAME: ${{ steps.build-info.outputs.binary-name }}
+      run: |
+        set -euo pipefail
+        make build APP="$BINARY_NAME"
+        ls -l "$BINARY_NAME"
+        info=$(file "$BINARY_NAME")
+        echo "$info"
+        # Release binaries must run on any distribution.
+        if [ "$GOOS" = linux ]; then
+          echo "$info" | grep -q 'statically linked' || { echo "not a static binary"; exit 1; }
+        fi

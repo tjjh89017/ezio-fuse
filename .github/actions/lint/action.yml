@@ -1,0 +1,20 @@
+name: 'Lint'
+description: 'Run golangci-lint on the codebase'
+
+inputs:
+  go-version:
+    description: 'Go version for setup-go'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version: ${{ inputs.go-version }}
+        check-latest: true
+
+    - name: golangci-lint
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: latest

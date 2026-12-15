@@ -1,0 +1,98 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "stable"
+  APP: "ezio-fuse"
+
+jobs:
+  # No lint/test: the tagged main commit already passed the CI workflow.
+
+  # Creates the draft first, so that the upload job only finds it.
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Create draft release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          prerelease: >-
+            ${{
+              contains(github.ref_name, 'RC') ||
+              contains(github.ref_name, 'rc')
+            }}
+
+  build:
+    name: Build (linux/${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: create-release
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The version comes from git describe.
+          fetch-depth: 0
+      - name: Build
+        id: build
+        uses: ./.github/actions/build
+        with:
+          os: linux
+          arch: ${{ matrix.arch }}
+          app-name: ${{ env.APP }}
+          go-version: ${{ env.GO_VERSION }}
+          tag: ${{ github.ref_name }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.binary-name }}
+          path: ${{ steps.build.outputs.binary-name }}
+          if-no-files-found: error
+
+  # Uploads all binaries with one SHA256 file.
+  publish:
+    name: Publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ezio-fuse-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256 file
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ezio-fuse-* > "ezio-fuse-${TAG}-SHA256SUMS"
+          cat "ezio-fuse-${TAG}-SHA256SUMS"
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          draft: true
+          prerelease: >-
+            ${{
+              contains(github.ref_name, 'RC') ||
+              contains(github.ref_name, 'rc')
+            }}
