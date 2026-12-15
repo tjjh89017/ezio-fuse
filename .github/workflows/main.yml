@@ -137,6 +137,12 @@ jobs:
           name: ${{ steps.build.outputs.binary-name }}
           path: ${{ steps.build.outputs.binary-name }}
           if-no-files-found: error
+      # The release writes this file; a module without a license fails here
+      # first.
+      - name: Licenses
+        env:
+          BINARY: ${{ steps.build.outputs.binary-name }}
+        run: .github/scripts/licenses.sh "$RUNNER_TEMP/LICENSES.txt" "$BINARY"
       # A second binary with coverage counters for the e2e jobs only.
       - name: Build with coverage
         id: build-cover

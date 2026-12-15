@@ -16,7 +16,7 @@ full semantics table.
 | `cmd/ezio-fuse/main.go` | Command line, signals, unmount, final sync, exit code |
 | `internal/blockdev` | Open the device (type and size checks, `O_EXCL`), `pwrite` loop, sync with a latched error |
 | `internal/filesystem` | Name parser, go-fuse nodes, virtual sizes, unit and mounted tests |
-| `scripts/third-party-licenses.sh` | License notices of Go and of the modules in a binary, for the release |
+| `.github/scripts/licenses.sh` | The license file of a release: LICENSE, then Go and each linked module |
 | `tests/e2e` | End-to-end tests on loop devices: the command line, and transfers between libtorrent, Transmission, qBittorrent and EZIO |
 | `.github` | CI workflows and actions |
 
