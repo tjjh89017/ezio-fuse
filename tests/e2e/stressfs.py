@@ -32,11 +32,13 @@ written byte must read exactly. STRESS_DEVICE names the device, so that a
 failure shows the device bytes too.
 
 After the unmount, a byte that the last life of a file wrote must hold the
-written value. A byte below the largest size that the file had, which the
-last life did not write, may hold the old value or 0: writeback of a mapped
-page sends the whole page, also the zeros that the page cache shows for
-bytes that no client wrote. Every other byte (above the largest size, in a
-gap, before OFFSET) must be unchanged.
+written value. A byte below the largest size that the file had may hold the
+old value or 0 if the last life did not write it, or if a truncate cut it
+off and the size covered it again before the next write to it: writeback of
+a mapped page sends the whole page, also the zeros that the page cache shows
+for such bytes. A written byte that no truncate cut off, or that the size
+never covered again, must hold the written value. Every other byte (above
+the largest size, in a gap, before OFFSET) must be unchanged.
 """
 import errno
 import mmap
@@ -86,6 +88,9 @@ class Extent:
         self.written = bytearray(length)
         # 1 for each byte written in this life, also when cut off since.
         self.life = bytearray(length)
+        # 1 for each byte that a truncate cut off and the size covered again
+        # before the next write to it; it stays 1 when cut off again.
+        self.stale = bytearray(length)
         self.largest = 0
         self.history = []
 
@@ -95,6 +100,32 @@ class Extent:
 
     def where(self):
         return 'file %x (length %d)' % (self.off, self.length)
+
+    def grow(self, size):
+        # Bytes written in this life above the old size were cut off; the
+        # page cache may hold zeros for them now.
+        if size > self.size:
+            self.stale[self.size:size] = or_bytes(self.stale[self.size:size], self.life[self.size:size])
+            self.size = size
+
+    def mark_written(self, off, data):
+        n = len(data)
+        self.model[off:off + n] = data
+        self.written[off:off + n] = b'\x01' * n
+        self.life[off:off + n] = b'\x01' * n
+        self.stale[off:off + n] = bytes(n)
+
+    def may_be_zero(self):
+        # 1 below the largest size where the last life did not write, or
+        # where a cut off byte was covered again.
+        below = int.from_bytes(b'\x01' * self.largest + bytes(self.length - self.largest), 'little')
+        unwritten = int.from_bytes(self.life.translate(bytes([1, 0]) + bytes(254)), 'little')
+        stale = int.from_bytes(self.stale, 'little')
+        return (below & (unwritten | stale)).to_bytes(self.length, 'little')
+
+
+def or_bytes(a, b):
+    return (int.from_bytes(a, 'little') | int.from_bytes(b, 'little')).to_bytes(len(a), 'little')
 
 
 def pread_all(fd, size, rng):
@@ -185,6 +216,7 @@ class Worker:
                 e.exists, e.size = True, 0
                 e.written = bytearray(e.length)
                 e.life = bytearray(e.length)
+                e.stale = bytearray(e.length)
             self.check_size(e)
         elif op == 'truncate':
             size = rng.randrange(0, e.length + 1)
@@ -192,6 +224,7 @@ class Worker:
                 os.ftruncate(self.open(e), size)
             else:
                 os.truncate(e.path(rng), size)
+            e.grow(size)
             e.size = size
             e.written[size:] = bytes(e.length - size)
             self.check_size(e)
@@ -203,10 +236,8 @@ class Worker:
             done = 0
             while done < n:
                 done += os.pwrite(fd, data[done:], off + done)
-            e.model[off:off + n] = data
-            e.written[off:off + n] = b'\x01' * n
-            e.life[off:off + n] = b'\x01' * n
-            e.size = max(e.size, off + n)
+            e.grow(off + n)
+            e.mark_written(off, data)
             self.span = (off, off + n)
             self.bytes += n
             self.detail = ' [%d,%d)' % (off, off + n)
@@ -236,9 +267,7 @@ class Worker:
                         data = rng.randbytes(n)
                         m[off:off + n] = data
                         m.flush()
-                        e.model[off:off + n] = data
-                        e.written[off:off + n] = b'\x01' * n
-                        e.life[off:off + n] = b'\x01' * n
+                        e.mark_written(off, data)
                         self.span = (off, off + n)
                         self.detail = ' write [%d,%d)' % (off, off + n)
                     else:
@@ -315,12 +344,7 @@ def run(mnt, image, served, offset, seed, seconds, workers):
                     if mask:
                         with open(mask, 'r+b') as f:
                             for e in own:
-                                # 1 below the largest size where the last life did not write.
-                                below = b'\x01' * e.largest + bytes(e.length - e.largest)
-                                unwritten = e.life.translate(bytes([1, 0]) + bytes(254))
-                                may = (int.from_bytes(below, 'little') & int.from_bytes(unwritten, 'little'))
-                                may = may.to_bytes(e.length, 'little')
-                                os.pwrite(f.fileno(), may, offset + e.off)
+                                os.pwrite(f.fileno(), e.may_be_zero(), offset + e.off)
                     history = os.environ.get('STRESS_HISTORY')
                     if history:
                         with open(history, 'a') as f:
