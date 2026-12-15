@@ -17,6 +17,10 @@ on:
         description: 'Base seed; empty for a random one'
         required: false
         default: ''
+  # Temporary: a 20 minute run of the branch.
+  push:
+    branches:
+      - ci/stress
   # A change of the stress files tests itself in a short run.
   pull_request:
     paths:
@@ -66,6 +70,7 @@ jobs:
         run: |
           minutes=30
           [ "$EVENT" = pull_request ] && minutes=3
+          [ "$EVENT" = push ] && minutes=20
           [ -n "$INPUT" ] && minutes=$INPUT
           case $minutes in ''|*[!0-9]*) echo "minutes must be a number: $minutes"; exit 1 ;; esac
           # The last round may end up to 10 min late, then the watchdog
