@@ -181,18 +181,38 @@ TR_FIELDS = ['id', 'percentDone', 'status', 'error', 'errorString',
              'leftUntilDone', 'peersConnected', 'haveValid', 'recheckProgress']
 
 
+# A stop must last this many consecutive samples and seconds to fail.
+TR_STOP_SAMPLES = 5
+TR_STOP_SECONDS = 4.0
+# RPC URL -> (consecutive stopped samples, monotonic time of the first one).
+_TR_STOPPED = {}
+
+
 def tr_status(url):
     ts = tr_rpc(url, 'torrent-get', fields=TR_FIELDS)['torrents']
     if len(ts) != 1:
+        _TR_STOPPED.pop(url, None)
         return None, 'torrents: %d' % len(ts), str(ts)
     t = ts[0]
     # error 3 is a local error such as an I/O error; 1 and 2 are tracker ones.
     if t['error'] == 3:
         raise RuntimeError('transmission local error: %s' % t['errorString'])
-    # status 0: stopped. Nothing in the test stops a torrent.
+    # status 0: stopped. With torrent-added-verify-mode full, Transmission
+    # shows a stop for a moment before the verify is queued and between the
+    # verify and the start. Nothing in the test stops a torrent, so only a
+    # stop that lasts is an error.
     if t['status'] == 0 and t['recheckProgress'] == 0:
-        raise RuntimeError('transmission stopped the torrent: error %s %s'
-                           % (t['error'], t['errorString']))
+        count, first = _TR_STOPPED.get(url, (0, time.monotonic()))
+        count += 1
+        _TR_STOPPED[url] = (count, first)
+        lasted = time.monotonic() - first
+        if count >= TR_STOP_SAMPLES and lasted >= TR_STOP_SECONDS:
+            raise RuntimeError('transmission stopped the torrent for %d samples (%.1f s): '
+                               'error %s %r: %s' % (count, lasted, t['error'],
+                                                    t['errorString'], json.dumps(t)))
+        return False, t['percentDone'], 'stopped (%d of %d samples): %s' % (
+            count, TR_STOP_SAMPLES, json.dumps(t))
+    _TR_STOPPED.pop(url, None)
     # status 5 and 6: queued to seed and seeding; 1 and 2: verify.
     done = t['percentDone'] >= 1 and t['leftUntilDone'] == 0 and t['status'] in (5, 6)
     return done, t['percentDone'], json.dumps(t)
