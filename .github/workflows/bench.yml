@@ -1,0 +1,123 @@
+name: Bench EZIO
+# Temporary: restore and seed with ezio-fuse compared with native EZIO.
+on:
+  push:
+    branches:
+      - bench/ezio-compare
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  QUICK: '1'
+
+jobs:
+  build:
+    name: Build (linux/${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build
+        id: build
+        uses: ./.github/actions/build
+        with:
+          os: linux
+          arch: ${{ matrix.arch }}
+          app-name: ezio-fuse
+          go-version: stable
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.binary-name }}
+          path: ${{ steps.build.outputs.binary-name }}
+          if-no-files-found: error
+
+  bench:
+    name: Bench (linux/${{ matrix.arch }}, ${{ matrix.storage }}, ${{ matrix.kind }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 180
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        storage: [tmpfs, disk]
+        kind: [small, large]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ezio-fuse-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist
+      - name: Install packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends e2fsprogs fuse3 python3 \
+            opentracker python3-libtorrent qbittorrent-nox \
+            build-essential cmake make libssl-dev libgrpc-dev libgrpc++-dev \
+            libprotobuf-dev protobuf-compiler-grpc libtorrent-rasterbar-dev \
+            libboost-program-options-dev libspdlog-dev python3-grpcio python3-grpc-tools
+          sudo systemctl stop opentracker 2> /dev/null || true
+      - name: Check out EZIO
+        uses: actions/checkout@v7
+        with:
+          repository: tjjh89017/ezio
+          ref: master
+          path: .e2e/ezio
+          persist-credentials: false
+      - name: EZIO cache key
+        id: ezio-key
+        run: |
+          set -euo pipefail
+          sha=$(git -C .e2e/ezio rev-parse HEAD)
+          echo "key=ezio-${ImageOS}-${ImageVersion}-${RUNNER_ARCH}-${sha}" >> "$GITHUB_OUTPUT"
+      - name: Cache EZIO
+        id: ezio-cache
+        uses: actions/cache@v6
+        with:
+          path: .e2e/ezio-bin
+          key: ${{ steps.ezio-key.outputs.key }}
+      - name: Build EZIO
+        if: steps.ezio-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cmake -S .e2e/ezio -B .e2e/ezio-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build .e2e/ezio-build -j"$(nproc)"
+          mkdir -p .e2e/ezio-bin
+          cp .e2e/ezio-build/ezio .e2e/ezio-bin/ezio
+      - name: Run the benchmark
+        env:
+          STORAGE: ${{ matrix.storage }}
+          KIND: ${{ matrix.kind }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
+          chmod +x "$bin"
+          sudo env "PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/bench" \
+            "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio" \
+            "QUICK=$QUICK" bash .github/scripts/bench-ezio.sh "$STORAGE" "$KIND"
+      - name: Write job summary
+        if: always()
+        run: |
+          f="$RUNNER_TEMP/bench/summary.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "No summary." >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.arch }}-${{ matrix.storage }}-${{ matrix.kind }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
