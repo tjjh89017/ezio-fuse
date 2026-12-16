@@ -3,9 +3,10 @@
 # shellcheck source-path=SCRIPTDIR
 # Stress job "BT": repeated transfers of transfer.sh with 1 KiB ext4 blocks
 # (many small extents) and ezio-fuse on both sides. The pairs take turns:
-# libtorrent, qBittorrent, libtorrent, Transmission. Every second round runs
-# the daemons with GOMAXPROCS=1 and GOGC=1. The peers use TCP, the default
-# of transfer.sh: uTP stalls of 60 s would cost rounds.
+# libtorrent, qBittorrent, libtorrent, Transmission. Every second turn of all
+# pairs runs the daemons with GOMAXPROCS=1 and GOGC=1, so that each pair runs
+# with both settings. The peers use TCP, the default of transfer.sh: uTP
+# stalls of 60 s would cost rounds.
 #
 # Environment: EZIO_SRC as for transfer.sh.
 set -euo pipefail
@@ -24,7 +25,7 @@ clients=(libtorrent qbittorrent libtorrent transmission)
 while stress_next; do
 	client=${clients[$((STRESS_ROUND % 4))]}
 	go_env=()
-	((STRESS_ROUND % 2)) || go_env=(GOMAXPROCS=1 GOGC=1)
+	((STRESS_ROUND / 4 % 2)) || go_env=(GOMAXPROCS=1 GOGC=1)
 	log "$client -> $client ${go_env[*]}"
 	dir=$LOG_DIR/round-$STRESS_ROUND
 	rc=0
