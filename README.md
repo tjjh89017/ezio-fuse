@@ -253,6 +253,11 @@ Transmission 4.1.1 with `rename-partial-files` on exits without a log line
 when ezio-fuse refuses the create of `NAME.part`. The ezio-fuse log has the
 warning with the refused name.
 
+For a restore, TCP is the better peer protocol: over uTP, libtorrent-based
+clients such as qBittorrent can pause for 60 s or more when the target disk
+is slower than the network. The data stays correct; in qBittorrent, set
+"Peer connection protocol" to TCP.
+
 Do not resume a download (`wget -c`, `curl -C -`) with a tool that
 preallocates the file: the size looks complete, and the tool skips the data.
 
