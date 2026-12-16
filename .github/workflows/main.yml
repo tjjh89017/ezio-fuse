@@ -255,6 +255,9 @@ jobs:
           # libtorrent 2.0 writes with pwrite by default; both write paths.
           - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: always_mmap_write }
           - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: always_pwrite }
+          # The other cases use TCP; uTP can stall for 60 s, well inside
+          # the download timeout of 900 s.
+          - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: utp }
           - { seeder: transmission, leecher: transmission, block-size: 4096 }
           - { seeder: transmission, leecher: transmission, block-size: 1024 }
           - { seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }

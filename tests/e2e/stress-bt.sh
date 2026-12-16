@@ -4,7 +4,8 @@
 # Stress job "BT": repeated transfers of transfer.sh with 1 KiB ext4 blocks
 # (many small extents) and ezio-fuse on both sides. The pairs take turns:
 # libtorrent, qBittorrent, libtorrent, Transmission. Every second round runs
-# the daemons with GOMAXPROCS=1 and GOGC=1.
+# the daemons with GOMAXPROCS=1 and GOGC=1. The peers use TCP, the default
+# of transfer.sh: uTP stalls of 60 s would cost rounds.
 #
 # Environment: EZIO_SRC as for transfer.sh.
 set -euo pipefail

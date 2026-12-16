@@ -24,7 +24,9 @@
 #                part-files: a Transmission or qBittorrent leecher with
 #                partial file names on must fail and change no byte, or
 #                whole-disk: both sides are whole disks with a partition
-#                table, and ezio-fuse serves the partition with --offset
+#                table, and ezio-fuse serves the partition with --offset,
+#                or utp: libtorrent and qBittorrent peers use only uTP;
+#                the default is only TCP, as uTP can stall for 60 s
 #
 # The swarm stays on the runner: the torrent names only the local opentracker
 # on a dummy interface (SWARM_IP), every client has DHT, PEX, LSD, UPnP and
@@ -45,11 +47,19 @@ ARIA2_ALLOC=prealloc
 LT_WRITE_MODE=
 PART_FILES=0
 WHOLE_DISK=0
+PROTOCOL=tcp
 # The partition of the whole-disk case starts at sector 2048, as fdisk does.
 PART_START=$((2048 * 512))
 if [[ $CLIENT_OPTION == whole-disk ]]; then
 	[[ $SEEDER != ezio && $LEECHER != ezio ]] || die "whole-disk needs ezio-fuse on both sides"
 	WHOLE_DISK=1
+	CLIENT_OPTION=
+fi
+if [[ $CLIENT_OPTION == utp ]]; then
+	for c in "$SEEDER" "$LEECHER"; do
+		[[ $c == libtorrent || $c == qbittorrent ]] || die "utp is for libtorrent and qBittorrent"
+	done
+	PROTOCOL=utp
 	CLIENT_OPTION=
 fi
 if [[ $CLIENT_OPTION == part-files ]]; then
@@ -79,7 +89,7 @@ CHECKSUMS=$WORK_DIR/checksums.txt
 PY=$E2E_DIR/bt.py
 
 exec > >(tee "$LOG_DIR/transfer.out") 2>&1
-log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZE"
+log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZE, peer protocol of libtorrent and qBittorrent: $PROTOCOL"
 
 for c in "$SEEDER" "$LEECHER"; do
 	case $c in
@@ -299,6 +309,7 @@ Accepted=true
 
 [BitTorrent]
 Session\Port=$port
+Session\BTProtocol=${PROTOCOL^^}
 Session\UseRandomPort=false
 Session\InterfaceAddress=$SWARM_IP
 Session\IPFilteringEnabled=false
@@ -347,7 +358,7 @@ start_client() {
 	libtorrent)
 		local mode=
 		[[ $seed == seed ]] || mode=$LT_WRITE_MODE
-		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" "$mode" \
+		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" "$mode" "$PROTOCOL" \
 			< /dev/null > "$log" 2>&1 &
 		pid=$!
 		CKIND[$role]=lt
