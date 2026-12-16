@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Drive the BitTorrent clients of the end-to-end tests.
 
-bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE [WRITE_MODE]
+bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE [WRITE_MODE [PROTOCOL]]
     a libtorrent session in the foreground; it writes its status to
-    STATUS_FILE every second and leaves cleanly on SIGTERM
+    STATUS_FILE every second and leaves cleanly on SIGTERM; PROTOCOL is
+    tcp (default) or utp, and the peers use only that one
 bt.py tr-add RPC_URL TORRENT SAVE_PATH [verify]
     add to transmission-daemon; "verify" checks the local data first
 bt.py qb-add WEBUI_URL TORRENT SAVE_PATH
@@ -53,11 +54,20 @@ def alert_mask(lt):
 LT_WRITE_MODES = {'always_pwrite': 0, 'always_mmap_write': 1, 'auto_mmap_write': 2}
 
 
+# Peer protocols of libtorrent: (TCP, uTP). Two libtorrent clients over uTP
+# can stall for 60 s (request_timeout) when the leecher writes more slowly
+# than data arrives, so the tests use TCP and test uTP as a variant.
+LT_PROTOCOLS = {'tcp': (True, False), 'utp': (False, True)}
+
+# peer_info flag of a uTP connection; the bindings do not export it.
+LT_UTP_SOCKET = 1 << 17
+
+
 # Address of the swarm on a dummy interface; see transfer.sh.
 SWARM_IP = os.environ.get('SWARM_IP', '127.0.0.1')
 
 
-def lt_run(torrent, save_path, port, status_file, write_mode=''):
+def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp'):
     import libtorrent as lt
     # The bindings take the default disk I/O of the library: mmap storage
     # in 2.x, which writes with pwrite or through the map by disk_write_mode.
@@ -82,12 +92,18 @@ def lt_run(torrent, save_path, port, status_file, write_mode=''):
     }
     if write_mode:
         settings['disk_write_mode'] = LT_WRITE_MODES[write_mode]
+    tcp, utp = LT_PROTOCOLS[protocol or 'tcp']
+    settings.update({'enable_outgoing_tcp': tcp, 'enable_incoming_tcp': tcp,
+                     'enable_outgoing_utp': utp, 'enable_incoming_utp': utp})
     # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
     try:
         ses = lt.session(settings, 0)
         print('session without default plugins: PEX off', flush=True)
         print('disk_write_mode: %s' % ses.get_settings().get('disk_write_mode', 'not supported'),
               flush=True)
+        got = ses.get_settings()
+        print('peer protocol: tcp %s, utp %s' % (got['enable_outgoing_tcp'],
+                                                 got['enable_outgoing_utp']), flush=True)
     except TypeError as e:
         sys.exit('libtorrent session(settings, flags) is missing, PEX stays on: %s' % e)
     atp = lt.add_torrent_params()
@@ -102,12 +118,16 @@ def lt_run(torrent, save_path, port, status_file, write_mode=''):
         if now - last >= 1:
             last = now
             s = h.status()
+            links = {'tcp': 0, 'utp': 0}
+            for p in h.get_peer_info():
+                links['utp' if p.flags & LT_UTP_SOCKET else 'tcp'] += 1
             st = {
                 'progress': s.progress,
                 'state': str(s.state),
                 'finished': bool(s.is_finished),
                 'seeding': bool(s.is_seeding),
                 'peers': s.num_peers,
+                'links': links,
                 'done': s.total_done,
                 'wanted': s.total_wanted,
                 'error': s.errc.message() if s.errc.value() else '',
@@ -283,7 +303,11 @@ def qb_status(url):
     keys = ('state', 'progress', 'num_seeds', 'num_leechs', 'downloaded', 'uploaded',
             'amount_left', 'save_path', 'content_path')
     done = t['progress'] >= 1 and t['amount_left'] == 0 and t['state'] in QB_DONE
-    return done, t['progress'], json.dumps({k: t.get(k) for k in keys})
+    info = {k: t.get(k) for k in keys}
+    # Connection type of each peer: "BT" is TCP, "\u03bcTP" (mu TP) is uTP.
+    peers = json.loads(http(url + '/api/v2/sync/torrentPeers?hash=' + t['hash']))
+    info['links'] = sorted(p.get('connection', '') for p in peers.get('peers', {}).values())
+    return done, t['progress'], json.dumps(info)
 
 
 # --- libtorrent status file -------------------------------------------------
@@ -392,6 +416,9 @@ def ping(client, endpoint):
         sys.exit('not ready: %s' % e)
 
 
+# qBittorrent preference bittorrent_protocol.
+QB_PROTOCOLS = {0: 'TCP and uTP', 1: 'TCP', 2: 'uTP'}
+
 # qBittorrent preference disk_io_type.
 QB_DISK_IO = {0: 'default (mmap with libtorrent 2.x on Linux)', 1: 'mmap', 2: 'posix (pread/pwrite)',
               3: 'simple pread/pwrite'}
@@ -402,8 +429,10 @@ def qb_info(url):
     build = json.loads(http(url + '/api/v2/app/buildInfo'))
     prefs = json.loads(http(url + '/api/v2/app/preferences'))
     dio = prefs.get('disk_io_type')
-    print('qBittorrent %s, libtorrent %s, disk_io_type %s = %s' % (
-        ver, build.get('libtorrent'), dio, QB_DISK_IO.get(dio, 'unknown')))
+    proto = prefs.get('bittorrent_protocol')
+    print('qBittorrent %s, libtorrent %s, disk_io_type %s = %s, bittorrent_protocol %s = %s' % (
+        ver, build.get('libtorrent'), dio, QB_DISK_IO.get(dio, 'unknown'),
+        proto, QB_PROTOCOLS.get(proto, 'unknown')))
 
 
 def info_hash(torrent):
