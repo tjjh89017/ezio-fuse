@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  QUICK: '1'
+  QUICK: '0'
 
 jobs:
   build:

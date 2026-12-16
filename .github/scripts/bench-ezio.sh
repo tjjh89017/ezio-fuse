@@ -74,6 +74,7 @@ fi
 	uname -a
 	grep PRETTY_NAME /etc/os-release
 	lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core|Socket|Vendor ID|CPU max MHz)'
+	lscpu -e=CPU,CORE,SOCKET
 	cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2> /dev/null || echo "governor: none"
 	free -m
 	df -h / "$DISK_BASE" "$FAST"
@@ -382,6 +383,24 @@ hwm() {
 sub() { python3 -c 'import sys; print("%.3f" % (float(sys.argv[1]) - float(sys.argv[2])) if sys.argv[1] and sys.argv[2] else "")' "$1" "$2"; }
 now() { date +%s.%N; }
 
+# finewait PID TIMEOUT DESC: wait_exit of lib.sh with a 10 ms poll, so
+# that a stop or sync time is not rounded up to 0.5 s.
+finewait() {
+	local end=$((SECONDS + $2))
+	while alive "$1"; do
+		((SECONDS < end)) || die "$3 did not exit within $2 s"
+		sleep 0.01
+	done
+	EXIT_RC=0
+	wait "$1" || EXIT_RC=$?
+}
+# fuse_stop NAME: stop_fuse of lib.sh with finewait.
+fuse_stop() {
+	kill -TERM "${FUSE_PID[$1]}"
+	finewait "${FUSE_PID[$1]}" 120 "ezio-fuse $1"
+	((EXIT_RC == 0)) || die "ezio-fuse $1 exited with $EXIT_RC"
+	! is_mounted "${FUSE_MNT[$1]}" || die "ezio-fuse $1 left its mount"
+}
 # ezio_start VAR CPUS INDEX: native EZIO on CPUS; its gRPC on port 50060+INDEX.
 ezio_start() {
 	local var=$1 cpus=$2 idx=$3 name=$4
@@ -393,7 +412,7 @@ ezio_start() {
 }
 ezio_stop() {
 	python3 "$PY" ezio-shutdown "127.0.0.1:$((50060 + $2))" > /dev/null 2>&1 || true
-	wait_exit "$1" 120 "EZIO"
+	finewait "$1" 120 "EZIO"
 }
 lt_start() {
 	local var=$1 save=$2 idx=$3 name=$4
@@ -405,7 +424,7 @@ lt_start() {
 }
 lt_stop() {
 	kill -TERM "$1"
-	wait_exit "$1" 120 "libtorrent"
+	finewait "$1" 120 "libtorrent"
 }
 # The qBittorrent profile of transfer.sh: TCP only, no partial names.
 qb_start() {
@@ -530,7 +549,7 @@ restore_run() {
 	ezio) ezio_stop "$cpid" 2 ;;
 	qb-fuse)
 		kill -TERM "$cpid"
-		wait_exit "$cpid" 120 qBittorrent
+		finewait "$cpid" 120 qBittorrent
 		;;
 	*) lt_stop "$cpid" ;;
 	esac
@@ -538,7 +557,7 @@ restore_run() {
 	case $v in
 	ezio) python3 -c 'import os, sys; fd = os.open(sys.argv[1], os.O_RDWR); os.fsync(fd)' "$tdev" ;;
 	lt-plain) sync -f "$W/leech" ;;
-	*) stop_fuse leech TERM ;;
+	*) fuse_stop leech ;;
 	esac
 	t3=$(now)
 	ezio_stop "$speer" 1
@@ -610,7 +629,7 @@ seed_run() {
 	*) lt_stop "$cpid" ;;
 	esac
 	case $v in
-	lt-fuse) stop_fuse seed TERM ;;
+	lt-fuse) fuse_stop seed ;;
 	lt-plain) umount "$W/seed" ;;
 	esac
 	if [[ -n $debug ]]; then
