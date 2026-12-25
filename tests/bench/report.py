@@ -36,6 +36,12 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                   runs_in   "host" or "container"
                   version   version of the client
                   settings  the effective settings of the client
+                  plugins   the plugins of the libtorrent session; null for
+                            EZIO and qBittorrent, which do not show them
+                  environment  os and, for client.py, python: the system that
+                            the client sees, on the host or in the container
+                  container image_id and the options of docker run that change
+                            how the client runs; null on the host
   results       a list with one entry for each metric and setup:
                   metric    "restore"       add of the torrent to 100 %
                             "restore_sync"  the same, plus the stop of the
@@ -211,8 +217,8 @@ def summary(d):
              for run, ops in d['fuse_requests'].items() for op, q in ops.items()])
         out += ['</details>', '']
     about = {k: d[k] for k in ('source', 'platform', 'data', 'versions')}
-    about['settings'] = {k: s.get('settings', {}) for k, s in d['setups'].items()}
-    out += ['<details><summary>Machine, data, versions and settings</summary>', '', '```json',
+    about['setups'] = d['setups']
+    out += ['<details><summary>Machine, data, versions and setups</summary>', '', '```json',
             json.dumps(about, indent=2), '```', '</details>', '']
     return '\n'.join(out)
 
@@ -224,7 +230,10 @@ def main():
     for name, s in f['setups'].items():
         status = s.pop('status', None)
         if status:
-            s.update(version=status['version'], settings=status['settings'])
+            s.update({k: status[k] for k in ('version', 'settings', 'plugins', 'environment')
+                      if k in status})
+        s.setdefault('plugins')
+        s.setdefault('container')
         setups[name] = s
     d = {'schema': 2, 'mode': f['mode'], 'reliable': f['mode'] == 'full',
          'complete': bool(f.get('complete')),

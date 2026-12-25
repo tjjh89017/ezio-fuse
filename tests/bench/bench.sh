@@ -179,8 +179,14 @@ fact versions.ezio_libtorrent "$(ldd "$EZIO_BIN" | awk '/libtorrent-rasterbar/ {
 fact versions.libtorrent_2_0 "$(python3 -c 'import libtorrent; print(libtorrent.__version__)')"
 fact versions.libtorrent_2_1 "$LT21_VERSION"
 fact versions.qbittorrent "$(qbittorrent-nox --version 2>&1 | sed -n 1p | awk '{print $NF}')"
+CONTAINER=$(python3 -c 'import json, sys
+print(json.dumps({"image_id": sys.argv[1], "options": sys.argv[2:]}))' \
+	"$(docker image inspect -f '{{.Id}}' "$LT21_IMAGE")" --network host "${LT21_OPTIONS[@]}")
 for v in "${RESTORE[@]}"; do
 	read -r client storage _ <<< "${SETUPS[$v]}"
+	# client.py replaces it with the system that it sees.
+	fact "setups.$v.environment.os" "$(. /etc/os-release && echo "$PRETTY_NAME")"
+	[[ $client != libtorrent-2.1 ]] || fact_json "setups.$v.container" "$CONTAINER"
 	fact "setups.$v.client" "$client"
 	fact "setups.$v.storage" "$storage"
 	fact "setups.$v.runs_in" "$([[ $client == libtorrent-2.1 ]] && echo container || echo host)"
