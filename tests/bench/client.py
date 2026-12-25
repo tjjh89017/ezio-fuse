@@ -5,9 +5,10 @@
 client.py [--disk-io BACKEND] [--min-version V] [--queue-bytes N]
           TORRENT SAVE_PATH PORT STATUS_FILE
 
-It writes its status every 50 ms, with the time of the add and of the finish,
-so that a download time is exact to 0.1 s. SIGTERM stops it. --queue-bytes
-sets max_queued_disk_bytes; without it the library default stays.
+It writes its status every 50 ms, with the time of the add and of the finish.
+The add includes the parse of the torrent, because EZIO and qBittorrent also
+parse it in their add request. SIGTERM stops it. --queue-bytes sets
+max_queued_disk_bytes; without it the library default stays.
 """
 import argparse
 import json
@@ -59,10 +60,11 @@ def main():
     effective['disk_io'] = a.disk_io or bt.lt_default_disk_io(bt.version_tuple(lt.__version__))
     print('libtorrent %s settings: %s' % (lt.__version__, json.dumps(effective)), flush=True)
 
-    # The torrent is parsed before the clock starts.
+    st = {'version': lt.__version__, 'settings': effective,
+          'finished': None, 'seeding': False, 'error': '',
+          'cpu_at_add_s': time.process_time(), 'added': time.time()}
     atp = bt.lt_params(lt, a.torrent, a.save_path, a.disk_io)
-    st = {'version': lt.__version__, 'settings': effective, 'added': time.time(),
-          'finished': None, 'seeding': False, 'error': ''}
+    st['parse_s'] = time.time() - st['added']
     h = bt.lt_add(lt, ses, atp, a.disk_io)
     while not stop:
         for alert in ses.pop_alerts():
