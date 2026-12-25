@@ -28,6 +28,8 @@ on:
       - tests/e2e/lib.sh
       - tests/e2e/bt.py
       - tests/e2e/libtorrent/**
+      - tests/e2e/verify.py
+      - .github/actions/build/**
       - .github/workflows/bench.yml
 
 # A run of one kind never cancels a run of another kind.
