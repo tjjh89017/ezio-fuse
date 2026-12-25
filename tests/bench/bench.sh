@@ -27,7 +27,7 @@
 # The setups run in turn with cold caches; each repetition rotates the order.
 # The other end is always native EZIO on tmpfs, on its own half of the CPUs.
 # Output in LOG_DIR: result.json (its layout is in report.py) and summary.md.
-# A speed never fails the run; a wrong byte does.
+# A speed never fails the run; a wrong byte does, and that run is not in a median.
 set -euo pipefail
 
 STORAGE=${1:?usage: bench.sh tmpfs|disk small|large [restore] [seed]}
@@ -64,8 +64,15 @@ CSV=$LOG_DIR/runs.csv
 FACTS=$LOG_DIR/facts.tsv
 rm -f "$LOG_DIR/summary.md" "$LOG_DIR/result.json" "$FACTS"
 
+# One fact is one line of FACTS.
+fact() { printf '%s\ts\t%s\n' "$1" "${2//$'\n'/ }" >> "$FACTS"; }
+fact_number() { printf '%s\tn\t%s\n' "$1" "$2" >> "$FACTS"; }
+fact_json() { printf '%s\tj\t%s\n' "$1" "$2" >> "$FACTS"; }
+json_list() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+
 # report: write the output from the runs so far.
 report() {
+	fact_json failures "$(json_list "${FAILURES[@]}")"
 	python3 "$BENCH_DIR/report.py" "$FACTS" "$CSV" "$LOG_DIR/result.json" "$LOG_DIR/summary.md"
 }
 # A failed job also reports the runs that it has.
@@ -135,11 +142,6 @@ LT21_OPTIONS=(--cpuset-cpus "$TEST_CPUS" --security-opt seccomp=unconfined
 	--security-opt apparmor=unconfined --log-driver none)
 lt21_version
 
-# One fact is one line of FACTS.
-fact() { printf '%s\ts\t%s\n' "$1" "${2//$'\n'/ }" >> "$FACTS"; }
-fact_number() { printf '%s\tn\t%s\n' "$1" "$2" >> "$FACTS"; }
-fact_json() { printf '%s\tj\t%s\n' "$1" "$2" >> "$FACTS"; }
-
 {
 	df -h / "$DISK_BASE" "$FAST"
 	free -m
@@ -160,7 +162,7 @@ fact source.started "$STARTED"
 fact job.arch "$(dpkg --print-architecture)"
 fact job.storage "$STORAGE"
 fact job.kind "$KIND"
-fact_json job.tests "$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${TESTS[@]}")"
+fact_json job.tests "$(json_list "${TESTS[@]}")"
 fact platform.kernel "$(uname -r)"
 fact platform.os "$(. /etc/os-release && echo "$PRETTY_NAME")"
 fact platform.cpu_model "$(LC_ALL=C lscpu | sed -n 's/^Model name: *//p' | head -n 1)"

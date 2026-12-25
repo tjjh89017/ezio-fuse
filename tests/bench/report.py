@@ -18,6 +18,8 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
   mode          "full" or "quick"
   reliable      false for a quick run: one run of a small image shows no speed
   complete      false when the job stopped before its last run
+  failed_runs   number of entries of "runs" whose check is not "ok"
+  failures      a list with the text of every failed check of the job
   repetitions   runs of each setup in each test
   source        commit, ref, event, run_id, run_attempt, started (UTC)
   job           arch, storage ("tmpfs" or "disk": where the side under test
@@ -39,8 +41,11 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                             "restore_sync"  the same, plus the stop of the
                                             client and the sync of the device
                             "seed"          add on the leecher to 100 %
-                  setup, runs
-                  median_mb_s, min_mb_s, max_mb_s
+                  setup
+                  runs      number of runs in the median; a run whose check is
+                            not "ok" is not in it
+                  failed    number of these other runs
+                  median_mb_s, min_mb_s, max_mb_s (null without a good run)
                   ratio     median_mb_s divided by that of the setup "ezio"
   runs          a list of every single run in the order of the job:
                   test ("restore" or "seed"), setup, repetition, bytes
@@ -118,14 +123,17 @@ def make_results(runs, setups):
     out = []
     for metric in METRICS:
         test, field = ('restore', 'sync_mb_s') if metric == 'restore_sync' else (metric, 'mb_s')
-        speeds = {s: [r[field] for r in runs if r['test'] == test and r['setup'] == s] for s in setups}
+        speeds = {s: [r[field] for r in runs if r['test'] == test and r['setup'] == s
+                      and r['check'] == 'ok'] for s in setups}
         base = statistics.median(speeds['ezio']) if speeds.get('ezio') else None
         for setup, v in speeds.items():
-            if v:
-                median = statistics.median(v)
-                out.append({'metric': metric, 'setup': setup, 'runs': len(v),
-                            'median_mb_s': median, 'min_mb_s': min(v), 'max_mb_s': max(v),
-                            'ratio': round(median / base, 4) if base else None})
+            failed = sum(r['test'] == test and r['setup'] == setup and r['check'] != 'ok' for r in runs)
+            if v or failed:
+                median = statistics.median(v) if v else None
+                out.append({'metric': metric, 'setup': setup, 'runs': len(v), 'failed': failed,
+                            'median_mb_s': median, 'min_mb_s': min(v, default=None),
+                            'max_mb_s': max(v, default=None),
+                            'ratio': round(median / base, 4) if v and base else None})
     return out
 
 
@@ -139,10 +147,18 @@ def queue(settings):
     return '-' if n is None else '%g MiB' % (n / 1048576)
 
 
+def cell(value, form):
+    return '-' if value is None else form % value
+
+
 def summary(d):
     job, out = d['job'], []
     out += ['### Benchmark: %s, %s, %s extents (%s run)' % (
         job['arch'], job['storage'], job['kind'], d['mode']), '']
+    if d['failures'] or d['failed_runs']:
+        out += ['**FAILED: %d check(s). %d run(s) wrote wrong data and are not in the medians and '
+                'ratios.**' % (len(d['failures']), d['failed_runs']), '']
+        out += ['- ' + text for text in d['failures']] + ['']
     if not d['reliable']:
         out += ['**The numbers of a quick run are not reliable.** One run of a small image shows '
                 'that the benchmark works, and at most a very large regression.', '']
@@ -158,15 +174,17 @@ def summary(d):
         if rows:
             out += ['#### ' + title, ''] + table(
                 ['Setup', 'Median MB/s', 'Min', 'Max', 'Ratio to EZIO', 'Runs'],
-                [[r['setup'], '%.0f' % r['median_mb_s'], '%.0f' % r['min_mb_s'], '%.0f' % r['max_mb_s'],
-                  '-' if r['ratio'] is None else '%.2f' % r['ratio'], r['runs']] for r in rows])
+                [[r['setup'], cell(r['median_mb_s'], '%.0f'), cell(r['min_mb_s'], '%.0f'),
+                  cell(r['max_mb_s'], '%.0f'), cell(r['ratio'], '%.2f'),
+                  '%d%s' % (r['runs'], ' (%d failed)' % r['failed'] if r['failed'] else '')]
+                 for r in rows])
     out += ['#### Setups', ''] + table(
         ['Setup', 'Client', 'Storage', 'Client runs in', 'max_queued_disk_bytes'],
         [[name, '%s (%s)' % (s['client'], s.get('version', '-')), s['storage'], s['runs_in'],
           queue(s.get('settings', {}))] for name, s in d['setups'].items()])
 
     def median(runs, key, scale=1):
-        v = [r[key] for r in runs if r[key] is not None]
+        v = [r[key] for r in runs if r[key] is not None and r['check'] == 'ok']
         return '%.1f' % (statistics.median(v) / scale) if v else '-'
 
     out += ['<details><summary>Time, CPU and memory (medians)</summary>', '']
@@ -209,7 +227,9 @@ def main():
             s.update(version=status['version'], settings=status['settings'])
         setups[name] = s
     d = {'schema': 2, 'mode': f['mode'], 'reliable': f['mode'] == 'full',
-         'complete': bool(f.get('complete')), 'repetitions': f['repetitions'],
+         'complete': bool(f.get('complete')),
+         'failed_runs': sum(r['check'] != 'ok' for r in runs), 'failures': f.get('failures', []),
+         'repetitions': f['repetitions'],
          'source': f['source'], 'job': f['job'], 'platform': f['platform'], 'data': f['data'],
          'versions': f['versions'], 'setups': setups, 'results': make_results(runs, setups),
          'runs': runs, 'fuse_requests': f.get('fuse_requests', {})}
