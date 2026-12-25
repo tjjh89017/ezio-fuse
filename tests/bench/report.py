@@ -13,9 +13,10 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
   schema        2. In schema 1 transfer_s of EZIO, qBittorrent and every seed
                 run had the start of a helper process in it, stop_s of EZIO
                 too, client_cpu_s of libtorrent had the start of the client,
-                and transfer_s of libtorrent had no parse of the torrent, but
-                0.5 s in which the torrent was paused. Do not compare these
-                values and the ratios between the schemas.
+                and transfer_s of libtorrent had no parse of the torrent.
+                libtorrent and qBittorrent added the torrent paused, so their
+                transfer_s had up to 1 s before the session started it. Do not
+                compare these values and the ratios between the schemas.
   mode          "full" or "quick"
   reliable      false for a quick run: one run of a small image shows no speed
   complete      false when the job stopped before its last run
