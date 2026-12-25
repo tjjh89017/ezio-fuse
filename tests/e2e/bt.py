@@ -357,7 +357,7 @@ def qb_add(url, torrent, save_path, forced=False):
 QB_DONE = ('uploading', 'stalledUP', 'queuedUP', 'forcedUP', 'pausedUP', 'stoppedUP')
 
 
-def qb_status(url):
+def qb_status(url, links=True):
     ts = json.loads(http(url + '/api/v2/torrents/info'))
     if len(ts) != 1:
         return None, 'torrents: %d' % len(ts), ''
@@ -368,6 +368,8 @@ def qb_status(url):
             'amount_left', 'save_path', 'content_path')
     done = t['progress'] >= 1 and t['amount_left'] == 0 and t['state'] in QB_DONE
     info = {k: t.get(k) for k in keys}
+    if not links:
+        return done, t['progress'], json.dumps(info)
     # Connection type of each peer: "BT" is TCP, "\u03bcTP" (mu TP) is uTP.
     peers = json.loads(http(url + '/api/v2/sync/torrentPeers?hash=' + t['hash']))
     info['links'] = sorted(p.get('connection', '') for p in peers.get('peers', {}).values())

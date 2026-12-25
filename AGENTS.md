@@ -154,8 +154,11 @@ byte fails it, never a speed.
   write speed there.
 - The timed interval is the same for every client: from directly before the add
   of the torrent, with its parse, to 100 %. No client starts the torrent
-  paused. The finish is exact to about 0.05 s, and to about 0.1 s for
-  qBittorrent, whose state refresh is set to 50 ms.
+  paused. The finish is exact to about 0.05 s.
+- The finish of qBittorrent has a resolution of about 0.25 s, with a mean error
+  of about 0.15 s, because its state refresh is set to 250 ms. The full run
+  51816601051 used 50 ms, which probably made qBittorrent slower by about 3 %
+  on small extents. Do not compare its qBittorrent numbers with later runs.
 - Results with `"schema": 1` in the JSON have other intervals. Do not compare
   their speeds or ratios with those of `"schema": 2`.
 - A run with wrong data fails the job, and is not in a median or ratio.

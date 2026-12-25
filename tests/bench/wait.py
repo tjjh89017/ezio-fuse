@@ -7,7 +7,8 @@ wait.py CLIENT ENDPOINT TIMEOUT PID [TORRENT SAVE_PATH [seed]]
 CLIENT is lt (ENDPOINT is the status file of client.py), ezio (gRPC address) or
 qb (WebUI URL). With TORRENT it adds the torrent first. The start is the time
 directly before that request, or the add of client.py for lt, or 0. It polls
-every 50 ms, as client.py does. The end of the process PID is an error.
+every 50 ms, as client.py does; qBittorrent renews its state less often, by its
+setting refresh_interval. The end of the process PID is an error.
 """
 import contextlib
 import functools
@@ -19,11 +20,14 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'e2e'))
 import bt  # noqa: E402
 
+# A request for the peers of qBittorrent would only add load to the client.
+STATUS = {'ezio': bt.ezio_status, 'qb': functools.partial(bt.qb_status, links=False)}
+
 
 def finished(client, endpoint):
     """Times of the start and of the finish, or None."""
     if client != 'lt':
-        return (0, time.time()) if bt.STATUS[client](endpoint)[0] else None
+        return (0, time.time()) if STATUS[client](endpoint)[0] else None
     with open(endpoint) as f:
         s = json.load(f)
     if s['error']:
@@ -34,7 +38,7 @@ def finished(client, endpoint):
 def add(client, endpoint, torrent, save_path, mode=''):
     """Add the torrent and return the time directly before the request."""
     # The status request opens the connection and loads the modules.
-    bt.STATUS[client](endpoint)
+    STATUS[client](endpoint)
     if client == 'ezio':
         return bt.ezio_add(endpoint, torrent, save_path, mode == 'seed')
     # Without "forced" the torrent is paused until a later tick of the session.
