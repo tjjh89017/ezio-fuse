@@ -521,6 +521,7 @@ stop_client() {
 	log "stop the $role client"
 	if ! alive "${CPID[$role]}"; then
 		log "the $role client has exited already"
+		[[ ${CKIND[$role]} != lt ]] || fail "the $role client exited before its stop"
 		return 0
 	fi
 	if [[ ${MAIN_PID[$role]} != "${CPID[$role]}" ]]; then
@@ -537,6 +538,7 @@ stop_client() {
 	wait_exit "${CPID[$role]}" 120 "$role client"
 	log "$role client exited with $EXIT_RC"
 	if [[ ${CKIND[$role]} == lt ]]; then
+		((EXIT_RC == 0)) || fail "the $role client exited with $EXIT_RC, want 0"
 		log "$role client: $(grep -m 1 '^libtorrent ' "$LOG_DIR/client-$role.log")"
 	fi
 }
