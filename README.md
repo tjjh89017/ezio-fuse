@@ -180,6 +180,17 @@ make test               # go test -race -cover ./...
 
 `make build` honors `GOOS`, `GOARCH` and `APP` (the output name).
 
+## Benchmark
+
+The workflow
+[Benchmark](https://github.com/tjjh89017/ezio-fuse/actions/workflows/bench.yml)
+compares BitTorrent clients on ezio-fuse with native EZIO each week: seed,
+restore, and restore with the final sync. The summary of each job has the
+median MB/s and the ratio to EZIO, and the artifacts `bench-result-*` have
+every single run as JSON. The jobs run on small shared virtual machines over
+loopback, so the ratios are a guide and not the speed of a real network or
+disk. A run on a pull request is only a quick check of the benchmark itself.
+
 ## Quick start
 
 Mount the device on `<save path>/<torrent name>`. For a torrent named `sda1`
