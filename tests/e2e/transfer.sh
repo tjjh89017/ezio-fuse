@@ -258,7 +258,7 @@ log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 # --- Clients -----------------------------------------------------------------
 # CPID is a child of this script. MAIN_PID is the client process itself; it
 # differs for a container, where CPID is the docker command.
-declare -A CPID=() MAIN_PID=() CKIND=() CEND=() NWPID=()
+declare -A CPID=() MAIN_PID=() CKIND=() CEND=() NWPID=() MMAP_PID=()
 
 # show_container ROLE: where the client and its ezio-fuse run.
 show_container() {
@@ -271,16 +271,20 @@ show_container() {
 	log "ok: the $1 client (pid $pid) is in a container ($client), its ezio-fuse on the host ($fuse)"
 }
 
-# mmap_watch ROLE PID DIR: record the first mapping of a file under DIR.
+# mmap_watch ROLE PID DIR: until PID ends, count the samples with a mapping of
+# a file under DIR, and record the first mappings. The interval is short,
+# because libtorrent 2.1 keeps its files open only during the download.
 mmap_watch() {
-	local role=$1 pid=$2 dir=$3
+	local role=$1 pid=$2 dir=$3 samples=0 mapped=0 lines
 	while alive "$pid"; do
-		if grep -F " $dir/" "/proc/$pid/maps" > "$LOG_DIR/mmap-$role.txt" 2> /dev/null; then
-			return 0
+		samples=$((samples + 1))
+		if lines=$(grep -F " $dir/" "/proc/$pid/maps" 2> /dev/null); then
+			((mapped)) || printf '%s\n' "$lines" > "$LOG_DIR/mmap-$role.txt"
+			mapped=$((mapped + 1))
 		fi
-		sleep 0.5
+		sleep 0.1
 	done
-	rm -f "$LOG_DIR/mmap-$role.txt"
+	echo "$mapped of $samples samples" > "$LOG_DIR/mmap-samples-$role.txt"
 }
 
 # partial_names SEED: true for a leecher of the part-files case.
@@ -460,19 +464,20 @@ start_client() {
 	MAIN_PID[$role]=$pid
 	PIDS+=("$pid")
 	if [[ -n $container ]]; then
-		lt21_wait_pid "$container"
+		POLL=0.05 lt21_wait_pid "$container"
 		pid=$LT21_PID
 		MAIN_PID[$role]=$pid
-		show_container "$role"
 	fi
+	if [[ $kind != ezio ]]; then
+		mmap_watch "$role" "$pid" "$target" &
+		MMAP_PID[$role]=$!
+		PIDS+=("$!")
+	fi
+	[[ -z $container ]] || show_container "$role"
 	python3 -u "$PY" netwatch "$LOG_DIR/net-outside-$role.txt" "$pid" \
 		> "$LOG_DIR/netwatch-$role.txt" 2>&1 &
 	NWPID[$role]=$!
 	PIDS+=("$!")
-	if [[ $kind != ezio ]]; then
-		mmap_watch "$role" "$pid" "$target" &
-		PIDS+=("$!")
-	fi
 	if [[ ${CKIND[$role]} != lt ]]; then
 		client_up() {
 			alive "${CPID[$1]}" || die "$1 client exited at start"
@@ -598,12 +603,14 @@ for role in seeder leecher; do
 	kind=$SEEDER
 	[[ $role == leecher ]] && kind=$LEECHER
 	[[ $kind == ezio ]] && continue
+	wait_exit "${MMAP_PID[$role]}" 30 "mmap watch of the $role"
+	samples=$(< "$LOG_DIR/mmap-samples-$role.txt")
 	if [[ -s $LOG_DIR/mmap-$role.txt ]]; then
-		log "storage of the $role ($kind): mmap of files on the mount seen"
+		log "storage of the $role ($kind): mmap of files on the mount seen in $samples"
 		head -n 3 "$LOG_DIR/mmap-$role.txt"
 		[[ $kind != libtorrent-2.1-pread ]] || fail "the pread disk I/O of the $role mapped a file"
 	else
-		log "storage of the $role ($kind): no mmap of files on the mount seen (pread/pwrite)"
+		log "storage of the $role ($kind): no mmap of files on the mount seen in $samples (pread/pwrite)"
 		# This also proves that mmap_watch finds a mapping in a container.
 		[[ $kind != libtorrent-2.1-mmap ]] || fail "the mmap disk I/O of the $role mapped no file"
 	fi
