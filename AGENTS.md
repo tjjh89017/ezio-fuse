@@ -153,8 +153,9 @@ byte fails it, never a speed.
   On tmpfs EZIO takes longer to stop than libtorrent, so this column is not a
   write speed there.
 - The timed interval is the same for every client: from directly before the add
-  of the torrent, with its parse, to 100 %. The finish is exact to about 0.05 s,
-  and to about 0.1 s for qBittorrent, whose state refresh is set to 50 ms.
+  of the torrent, with its parse, to 100 %. No client starts the torrent
+  paused. The finish is exact to about 0.05 s, and to about 0.1 s for
+  qBittorrent, whose state refresh is set to 50 ms.
 - Results with `"schema": 1` in the JSON have other intervals. Do not compare
   their speeds or ratios with those of `"schema": 2`.
 - A run with wrong data fails the job, and is not in a median or ratio.

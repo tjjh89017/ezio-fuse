@@ -37,8 +37,9 @@ def add(client, endpoint, torrent, save_path, mode=''):
     bt.STATUS[client](endpoint)
     if client == 'ezio':
         return bt.ezio_add(endpoint, torrent, save_path, mode == 'seed')
+    # Without "forced" the torrent is paused until a later tick of the session.
     with contextlib.redirect_stdout(sys.stderr):
-        return bt.qb_add(endpoint, torrent, save_path)
+        return bt.qb_add(endpoint, torrent, save_path, forced=True)
 
 
 def running(pid):

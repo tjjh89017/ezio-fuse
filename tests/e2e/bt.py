@@ -328,11 +328,13 @@ def a2_status(url):
 
 # --- qBittorrent -----------------------------------------------------------
 
-def qb_add(url, torrent, save_path):
+def qb_add(url, torrent, save_path, forced=False):
     boundary = uuid.uuid4().hex
     fields = {'savepath': save_path, 'autoTMM': 'false', 'contentLayout': 'Original',
               'skip_checking': 'false', 'paused': 'false', 'stopped': 'false',
               'root_folder': 'true'}
+    if forced:
+        fields['forced'] = 'true'
     parts = []
     for k, v in fields.items():
         parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
