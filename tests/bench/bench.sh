@@ -625,6 +625,8 @@ seed_run() {
 # is the zigzag 0, 1, -1, 2, -2, ... plus the repetition, modulo COUNT. With an
 # even COUNT a setup has another setup before it in every repetition. For an
 # odd one every second order is reversed, and only few pairs come back.
+# Neighbors are balanced, places are not: with 5 repetitions the mean place in
+# a restore, counted from 0 to 7, is 4.8 for ezio and 2.0 for lt21-pread-fuse-1m.
 order_index() {
 	local n=$1 rep=$2 i=$3
 	((n % 2 == 0 || rep % 2)) || i=$((n - 1 - i))

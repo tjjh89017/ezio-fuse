@@ -71,8 +71,9 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                   parse_s     the part of transfer_s that libtorrent needs to
                               parse the torrent; null when not measured
                   mb_s, sync_mb_s (null for seed)
-                  client_cpu_s, fuse_cpu_s, peer_cpu_s (from the start to the
-                              end of transfer_s)
+                  client_cpu_s  from the start to the end of transfer_s
+                  fuse_cpu_s, peer_cpu_s  the same for seed; for restore from
+                              directly before the start of the client process
                   client_peak_kib, fuse_peak_kib, peer_peak_kib
                             (peak RSS, with the mapped pages of files)
                   mapped    true when the client had a file of the torrent
