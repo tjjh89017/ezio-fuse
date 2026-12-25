@@ -24,7 +24,7 @@
 # client that has a write queue writes it then. The sync starts there: fsync of
 # the device, sync of the ext4, or the stop of ezio-fuse with its final sync.
 #
-# The setups run in turn with cold caches; each repetition rotates the order.
+# The setups run in turn with cold caches, in another order for each repetition.
 # The other end is always native EZIO on tmpfs, on its own half of the CPUs.
 # Output in LOG_DIR: result.json (its layout is in report.py) and summary.md.
 # A speed never fails the run; a wrong byte does, and that run is not in a median.
@@ -618,12 +618,23 @@ seed_run() {
 		"the helper needed $(sub "$t0" "$called") s before the add, not counted"
 }
 
-# --- Runs: each repetition rotates the order of the setups ----------------
+# --- Runs -------------------------------------------------------------------
+# order_index COUNT REPETITION PLACE: set INDEX to the setup at PLACE. The order
+# is the zigzag 0, 1, -1, 2, -2, ... plus the repetition, modulo COUNT. With an
+# even COUNT a setup has another setup before it in every repetition. For an
+# odd one every second order is reversed, and only few pairs come back.
+order_index() {
+	local n=$1 rep=$2 i=$3
+	((n % 2 == 0 || rep % 2)) || i=$((n - 1 - i))
+	INDEX=$((((i % 2 ? (i + 1) / 2 : n - i / 2) + rep) % n))
+}
+
 for t in "${TESTS[@]}"; do
 	if [[ $t == restore ]]; then list=("${RESTORE[@]}"); else list=("${SEED[@]}"); fi
 	for ((rep = 1; rep <= REPS; rep++)); do
 		for ((i = 0; i < ${#list[@]}; i++)); do
-			"${t}_run" "${list[(i + rep) % ${#list[@]}]}" "$rep"
+			order_index "${#list[@]}" "$rep" "$i"
+			"${t}_run" "${list[INDEX]}" "$rep"
 		done
 	done
 done
