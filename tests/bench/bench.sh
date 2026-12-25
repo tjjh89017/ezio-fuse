@@ -265,17 +265,22 @@ finewait() {
 }
 
 # --- The fixed peer: native EZIO on tmpfs ---------------------------------------
-# ezio_start VAR CPUS INDEX NAME: its gRPC is on port 50060+INDEX.
+ezio_ready() {
+	alive "$1" || die "EZIO $2 exited at start"
+	python3 "$PY" ping ezio "$3" 2> /dev/null
+}
+# ezio_start VAR CPUS INDEX NAME: its gRPC is on port 15060+INDEX, below the
+# range of ports that the kernel gives to outgoing connections.
 ezio_start() {
 	local var=$1 cpus=$2 idx=$3 name=$4
-	taskset -c "$cpus" "$EZIO_BIN" --listen "127.0.0.1:$((50060 + idx))" --port "$((6890 + idx))" \
+	taskset -c "$cpus" "$EZIO_BIN" --listen "127.0.0.1:$((15060 + idx))" --port "$((6890 + idx))" \
 		--allow-multiple-connections-per-ip < /dev/null > "$LOG_DIR/$name.log" 2>&1 &
 	PIDS+=("$!")
 	printf -v "$var" '%s' "$!"
-	wait_until 60 "EZIO $name gRPC" python3 "$PY" ping ezio "127.0.0.1:$((50060 + idx))"
+	wait_until 60 "EZIO $name gRPC" ezio_ready "$!" "$name" "127.0.0.1:$((15060 + idx))"
 }
 ezio_stop() {
-	python3 "$PY" ezio-shutdown "127.0.0.1:$((50060 + $2))" > /dev/null 2>&1 || true
+	python3 "$PY" ezio-shutdown "127.0.0.1:$((15060 + $2))" > /dev/null 2>&1 || true
 	finewait "$1" 120 "EZIO"
 }
 
@@ -321,7 +326,7 @@ client_start() {
 # client_wait SETUP: print the time when the client has the whole torrent.
 client_wait() {
 	case $1 in
-	ezio) python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:50062 1800 "$CLIENT_PID" ;;
+	ezio) python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15062 1800 "$CLIENT_PID" ;;
 	qbittorrent-*) python3 "$BENCH_DIR/wait.py" qb "$WEBUI" 1800 "$CLIENT_PID" ;;
 	*) python3 "$BENCH_DIR/wait.py" lt "$STATUS" 1800 "$CLIENT_PID" ;;
 	esac
@@ -471,8 +476,8 @@ restore_run() {
 	fi
 	drop_caches
 	ezio_start peer "$PEER_CPUS" 1 peer-seeder
-	python3 "$PY" ezio-add 127.0.0.1:50061 "$TORRENT" "$SRC_DEV" seed > /dev/null
-	python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:50061 120 "$peer" > /dev/null
+	python3 "$PY" ezio-add 127.0.0.1:15061 "$TORRENT" "$SRC_DEV" seed > /dev/null
+	python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 120 "$peer" > /dev/null
 	if [[ $storage == ezio-fuse ]]; then
 		start_fuse restore "$tdev" "$dir/sda1" --rw "${flags[@]}"
 		fuse=${FUSE_PID[restore]}
@@ -482,7 +487,7 @@ restore_run() {
 	case $v in
 	ezio)
 		c0=$(cpu "$CLIENT_PID") t0=$(now)
-		python3 "$PY" ezio-add 127.0.0.1:50062 "$TORRENT" "$tdev" > /dev/null
+		python3 "$PY" ezio-add 127.0.0.1:15062 "$TORRENT" "$tdev" > /dev/null
 		;;
 	qbittorrent-*)
 		c0=$(cpu "$CLIENT_PID") t0=$(now)
@@ -553,14 +558,14 @@ seed_run() {
 		;;
 	esac
 	client_start "$v" "$dir"
-	[[ $v != ezio ]] || python3 "$PY" ezio-add 127.0.0.1:50062 "$TORRENT" "$TEST_SRC_DEV" seed > /dev/null
+	[[ $v != ezio ]] || python3 "$PY" ezio-add 127.0.0.1:15062 "$TORRENT" "$TEST_SRC_DEV" seed > /dev/null
 	client_wait "$v" > /dev/null
 	# The seeder has checked its data; the transfer starts with cold caches.
 	drop_caches
 	ezio_start peer "$PEER_CPUS" 1 peer-leecher
 	c0=$(cpu "$CLIENT_PID") p0=$(cpu "$peer") f0=$(cpu "$fuse") t0=$(now)
-	python3 "$PY" ezio-add 127.0.0.1:50061 "$TORRENT" "$tdev" > /dev/null
-	t1=$(python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:50061 1800 "$peer")
+	python3 "$PY" ezio-add 127.0.0.1:15061 "$TORRENT" "$tdev" > /dev/null
+	t1=$(python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 1800 "$peer")
 	local client_cpu fuse_cpu peer_cpu client_peak fuse_peak peer_peak
 	client_cpu=$(sub "$(cpu "$CLIENT_PID")" "$c0") peer_cpu=$(sub "$(cpu "$peer")" "$p0")
 	fuse_cpu=$(sub "$(cpu "$fuse")" "$f0")
