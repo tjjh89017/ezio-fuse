@@ -148,9 +148,16 @@ byte fails it, never a speed.
 - On disk, the noise inside one job can be larger than 0.1. Use the direction
   of a large gap, not the value. Look at the minimum and maximum of the EZIO
   runs first.
-- "Restore with stop and sync" includes the shutdown of the client. On tmpfs
-  EZIO takes longer to stop than libtorrent, so this column is not a write
-  speed there.
-- The finish time of qBittorrent has a resolution of about 1.5 s.
+- "Restore with stop and sync" includes the shutdown of the client. The stop
+  cannot be taken out: libtorrent and qBittorrent can write their queue in it.
+  On tmpfs EZIO takes longer to stop than libtorrent, so this column is not a
+  write speed there.
+- The timed interval is the same for every client: from directly before the add
+  of the torrent, with its parse, to 100 %. The finish is exact to about 0.05 s,
+  and to about 0.1 s for qBittorrent, whose state refresh is set to 50 ms.
+- Results with `"schema": 1` in the JSON have other intervals. Do not compare
+  their speeds or ratios with those of `"schema": 2`.
+- A run with wrong data fails the job, and is not in a median or ratio.
 - libtorrent 2.0 and 2.1 differ in more than the disk backend: the library
   version, the default plugins, and the container with its own distribution.
+  The JSON records these for each setup.
