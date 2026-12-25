@@ -6,7 +6,10 @@
 # seeder to a leecher on 127.0.0.1 through a local opentracker.
 #
 # Usage: transfer.sh SEEDER LEECHER
-#   SEEDER, LEECHER: libtorrent, transmission, qbittorrent, aria2 or ezio.
+#   SEEDER, LEECHER: libtorrent, transmission, qbittorrent, aria2, ezio or
+#   libtorrent-2.1-BACKEND with the disk I/O BACKEND pread, mmap or posix.
+#   libtorrent-2.1 runs in a container of LT21_IMAGE; ezio-fuse and every
+#   other client run on the host.
 #   A client other than ezio reads or writes the device through ezio-fuse,
 #   read-only on the seeder and read-write on the leecher. EZIO uses the
 #   device directly.
@@ -19,6 +22,8 @@
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
 #   FILL_SEED    seed of the files of the source (default random)
+#   LT21_IMAGE   image of tests/e2e/libtorrent, built before the test
+#                (default ezio-fuse-e2e-libtorrent-2.1)
 #   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
 #                disk_write_mode of a libtorrent leecher (default: library),
 #                part-files: a Transmission or qBittorrent leecher with
@@ -43,6 +48,9 @@ BLOCK_SIZE=${BLOCK_SIZE:-4096}
 IMAGE_MIB=${IMAGE_MIB:-1024}
 TIMEOUT=${TIMEOUT:-900}
 CLIENT_OPTION=${CLIENT_OPTION:-}
+LT21_IMAGE=${LT21_IMAGE:-ezio-fuse-e2e-libtorrent-2.1}
+# Earlier 2.1 versions have bugs in the pread disk I/O.
+LT21_MIN_VERSION=2.1.3
 ARIA2_ALLOC=prealloc
 LT_WRITE_MODE=
 PART_FILES=0
@@ -57,7 +65,7 @@ if [[ $CLIENT_OPTION == whole-disk ]]; then
 fi
 if [[ $CLIENT_OPTION == utp ]]; then
 	for c in "$SEEDER" "$LEECHER"; do
-		[[ $c == libtorrent || $c == qbittorrent ]] || die "utp is for libtorrent and qBittorrent"
+		[[ $c == libtorrent* || $c == qbittorrent ]] || die "utp is for libtorrent and qBittorrent"
 	done
 	PROTOCOL=utp
 	CLIENT_OPTION=
@@ -94,6 +102,7 @@ log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZ
 for c in "$SEEDER" "$LEECHER"; do
 	case $c in
 	libtorrent | transmission | qbittorrent | aria2 | ezio) ;;
+	libtorrent-2.1-pread | libtorrent-2.1-mmap | libtorrent-2.1-posix) ;;
 	*) die "unknown client: $c" ;;
 	esac
 done
@@ -120,6 +129,13 @@ if [[ $SEEDER == ezio || $LEECHER == ezio ]]; then
 		--grpc_python_out="$WORK_DIR/py" "$EZIO_SRC/ezio.proto"
 	export PYTHONPATH=$WORK_DIR/py
 	echo "ezio commit $(git -C "$EZIO_SRC" rev-parse HEAD 2> /dev/null || echo unknown)" |
+		tee -a "$LOG_DIR/versions.txt"
+fi
+if [[ $SEEDER == libtorrent-2.1-* || $LEECHER == libtorrent-2.1-* ]]; then
+	need_cmd docker
+	docker image inspect "$LT21_IMAGE" > /dev/null || die "no image $LT21_IMAGE: build tests/e2e/libtorrent"
+	docker run --rm --pull=never "$LT21_IMAGE" \
+		-c 'import libtorrent as lt; print("python3-libtorrent in the container", lt.__version__)' |
 		tee -a "$LOG_DIR/versions.txt"
 fi
 if [[ $SEEDER == transmission || $LEECHER == transmission ]]; then
@@ -244,7 +260,29 @@ SRC_SHA=$(dev_sha "$SRC_DEV")
 log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 
 # --- Clients -----------------------------------------------------------------
-declare -A CPID=() CKIND=() CEND=() NWPID=()
+# CPID is a child of this script. MAIN_PID is the client process itself; it
+# differs for a container, where CPID is the docker command.
+declare -A CPID=() MAIN_PID=() CKIND=() CEND=() NWPID=()
+
+# container_pid ROLE NAME: set MAIN_PID to the host pid of the container.
+container_pid() {
+	local pid
+	alive "${CPID[$1]}" || die "the $1 container exited at start"
+	pid=$(docker inspect -f '{{.State.Pid}}' "$2" 2> /dev/null) || return 1
+	((pid > 0)) || return 1
+	MAIN_PID[$1]=$pid
+}
+
+# show_container ROLE: where the client and its ezio-fuse run.
+show_container() {
+	local pid=${MAIN_PID[$1]} host client fuse
+	host=$(readlink /proc/self/ns/mnt)
+	client=$(readlink "/proc/$pid/ns/mnt")
+	fuse=$(readlink "/proc/${FUSE_PID[$1]}/ns/mnt")
+	[[ $client != "$host" ]] || die "the $1 client is not in a container"
+	[[ $fuse == "$host" ]] || die "ezio-fuse of the $1 is not on the host"
+	log "ok: the $1 client (pid $pid) is in a container ($client), its ezio-fuse on the host ($fuse)"
+}
 
 # mmap_watch ROLE PID DIR: record the first mapping of a file under DIR.
 mmap_watch() {
@@ -351,7 +389,7 @@ EOF
 # device for ezio. INDEX picks the ports.
 start_client() {
 	local role=$1 kind=$2 idx=$3 target=$4 seed=$5
-	local port=$((6890 + idx)) dir=$WORK_DIR/$role-$kind log=$LOG_DIR/client-$role.log pid
+	local port=$((6890 + idx)) dir=$WORK_DIR/$role-$kind log=$LOG_DIR/client-$role.log pid container=
 	mkdir -p "$dir"
 	log "start $kind as $role (target $target)"
 	case $kind in
@@ -359,6 +397,24 @@ start_client() {
 		local mode=
 		[[ $seed == seed ]] || mode=$LT_WRITE_MODE
 		python3 -u "$PY" lt-run "$TORRENT" "$target" "$port" "$dir/status.json" "$mode" "$PROTOCOL" \
+			< /dev/null > "$log" 2>&1 &
+		pid=$!
+		CKIND[$role]=lt
+		CEND[$role]=$dir/status.json
+		;;
+	libtorrent-2.1-*)
+		container=ezio-fuse-e2e-$role-$$
+		UNDO+=("docker rm -f $container > /dev/null 2>&1")
+		# The mount exists already, so the bind mount of its parent has it.
+		# rslave: an unmount on the host reaches the container too. The paths
+		# are those of the host, so that /proc/PID/maps shows them alike.
+		docker run --rm --pull=never --name "$container" --network host -e SWARM_IP \
+			--mount "type=bind,src=$PY,dst=/bt.py,readonly" \
+			--mount "type=bind,src=$TORRENT,dst=$TORRENT,readonly" \
+			--mount "type=bind,src=$dir,dst=$dir" \
+			--mount "type=bind,src=$target,dst=$target,bind-propagation=rslave" \
+			"$LT21_IMAGE" /bt.py lt-run "$TORRENT" "$target" "$port" "$dir/status.json" \
+			"" "$PROTOCOL" "${kind#libtorrent-2.1-}" "$LT21_MIN_VERSION" \
 			< /dev/null > "$log" 2>&1 &
 		pid=$!
 		CKIND[$role]=lt
@@ -423,7 +479,14 @@ start_client() {
 		;;
 	esac
 	CPID[$role]=$pid
+	MAIN_PID[$role]=$pid
 	PIDS+=("$pid")
+	if [[ -n $container ]]; then
+		wait_until "$WAIT_TIMEOUT" "container of the $role" container_pid "$role" "$container"
+		pid=${MAIN_PID[$role]}
+		PIDS+=("$pid")
+		show_container "$role"
+	fi
 	python3 -u "$PY" netwatch "$LOG_DIR/net-outside-$role.txt" "$pid" \
 		> "$LOG_DIR/netwatch-$role.txt" 2>&1 &
 	NWPID[$role]=$!
@@ -432,7 +495,7 @@ start_client() {
 		mmap_watch "$role" "$pid" "$target" &
 		PIDS+=("$!")
 	fi
-	if [[ $kind != libtorrent ]]; then
+	if [[ ${CKIND[$role]} != lt ]]; then
 		client_up() {
 			alive "${CPID[$1]}" || die "$1 client exited at start"
 			python3 "$PY" ping "${CKIND[$1]}" "${CEND[$1]}" > /dev/null 2>&1
@@ -468,7 +531,7 @@ wait_client() {
 }
 
 stop_client() {
-	local role=$1
+	local role=$1 lib
 	kill -TERM "${NWPID[$role]}"
 	wait_exit "${NWPID[$role]}" 30 "netwatch of the $role"
 	cat "$LOG_DIR/netwatch-$role.txt"
@@ -482,13 +545,22 @@ stop_client() {
 		log "the $role client has exited already"
 		return 0
 	fi
+	if [[ ${MAIN_PID[$role]} != "${CPID[$role]}" ]]; then
+		# This also shows that mmap_watch can read the maps of the container.
+		lib=$(grep -m 1 -o '/[^ ]*libtorrent-rasterbar[^ ]*' "/proc/${MAIN_PID[$role]}/maps") ||
+			die "no libtorrent library in the maps of the $role client"
+		log "library of the $role client: $lib"
+	fi
 	if [[ ${CKIND[$role]} == ezio ]]; then
 		python3 "$PY" ezio-shutdown "${CEND[$role]}"
 	else
-		kill -TERM "${CPID[$role]}"
+		kill -TERM "${MAIN_PID[$role]}"
 	fi
 	wait_exit "${CPID[$role]}" 120 "$role client"
 	log "$role client exited with $EXIT_RC"
+	if [[ ${CKIND[$role]} == lt ]]; then
+		log "$role client: $(grep -m 1 '^libtorrent ' "$LOG_DIR/client-$role.log")"
+	fi
 }
 
 # --- 4. Seeder ---------------------------------------------------------------
@@ -549,6 +621,7 @@ for role in seeder leecher; do
 	if [[ -s $LOG_DIR/mmap-$role.txt ]]; then
 		log "storage of the $role ($kind): mmap of files on the mount seen"
 		head -n 3 "$LOG_DIR/mmap-$role.txt"
+		[[ $kind != libtorrent-2.1-pread ]] || fail "the pread disk I/O of the $role mapped a file"
 	else
 		log "storage of the $role ($kind): no mmap of files on the mount seen (pread/pwrite)"
 	fi
