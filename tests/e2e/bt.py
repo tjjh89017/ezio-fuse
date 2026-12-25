@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Drive the BitTorrent clients of the end-to-end tests.
 
-bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE [WRITE_MODE [PROTOCOL]]
+bt.py lt-run TORRENT SAVE_PATH PORT STATUS_FILE [WRITE_MODE [PROTOCOL
+        [DISK_IO [MIN_VERSION]]]]
     a libtorrent session in the foreground; it writes its status to
     STATUS_FILE every second and leaves cleanly on SIGTERM; PROTOCOL is
-    tcp (default) or utp, and the peers use only that one
+    tcp (default) or utp, and the peers use only that one; DISK_IO is pread,
+    mmap or posix and needs libtorrent 2.1; a libtorrent older than
+    MIN_VERSION is an error
 bt.py tr-add RPC_URL TORRENT SAVE_PATH [verify]
     add to transmission-daemon; "verify" checks the local data first
 bt.py qb-add WEBUI_URL TORRENT SAVE_PATH
@@ -67,13 +70,52 @@ LT_UTP_SOCKET = 1 << 17
 SWARM_IP = os.environ.get('SWARM_IP', '127.0.0.1')
 
 
-def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp'):
+# Disk I/O backends that the bindings of libtorrent 2.1 can select.
+LT_DISK_IO = ('pread', 'mmap', 'posix')
+
+
+def version_tuple(text):
+    return tuple(int(n) for n in text.split('.')[:3])
+
+
+def lt_default_disk_io(version):
+    if version >= (2, 1):
+        return 'pread (2.1 default)'
+    # 2.0 writes with pwrite or through the map by disk_write_mode.
+    return 'mmap storage (2.0 default)' if version >= (2, 0) else 'pread/pwrite (1.x)'
+
+
+def lt_session(lt, settings, disk_io):
+    if not disk_io:
+        # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
+        try:
+            ses = lt.session(settings, 0)
+        except TypeError as e:
+            sys.exit('libtorrent session(settings, flags) is missing, PEX stays on: %s' % e)
+        print('session without default plugins: PEX off', flush=True)
+        return ses
+    # A session from session_params has the default plugins; the torrent
+    # flag disable_pex keeps PEX off.
+    params = lt.session_params()
+    params.settings = settings
+    params.disk_io_constructor = disk_io + '_disk_io_constructor'
+    return lt.session(params)
+
+
+def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp',
+           disk_io='', min_version=''):
     import libtorrent as lt
-    # The bindings take the default disk I/O of the library: mmap storage
-    # in 2.x, which writes with pwrite or through the map by disk_write_mode.
-    major = int(lt.__version__.split('.')[0])
+    version = version_tuple(lt.__version__)
+    if min_version and version < version_tuple(min_version):
+        sys.exit('libtorrent %s is older than %s' % (lt.__version__, min_version))
+    # The library takes an unknown name as the default without an error, and
+    # its getter never shows the selection, so check the request here.
+    if disk_io and disk_io not in LT_DISK_IO:
+        sys.exit('unknown disk I/O backend: %s' % disk_io)
+    if disk_io and not hasattr(lt.session_params, 'disk_io_constructor'):
+        sys.exit('libtorrent %s cannot select a disk I/O backend' % lt.__version__)
     print('libtorrent %s, disk I/O: %s' % (
-        lt.__version__, 'mmap storage (2.x default)' if major >= 2 else 'pread/pwrite (1.x)'),
+        lt.__version__, disk_io + ' (requested)' if disk_io else lt_default_disk_io(version)),
         flush=True)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
@@ -95,21 +137,21 @@ def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp')
     tcp, utp = LT_PROTOCOLS[protocol or 'tcp']
     settings.update({'enable_outgoing_tcp': tcp, 'enable_incoming_tcp': tcp,
                      'enable_outgoing_utp': utp, 'enable_incoming_utp': utp})
-    # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
-    try:
-        ses = lt.session(settings, 0)
-        print('session without default plugins: PEX off', flush=True)
-        print('disk_write_mode: %s' % ses.get_settings().get('disk_write_mode', 'not supported'),
-              flush=True)
-        got = ses.get_settings()
-        print('peer protocol: tcp %s, utp %s' % (got['enable_outgoing_tcp'],
-                                                 got['enable_outgoing_utp']), flush=True)
-    except TypeError as e:
-        sys.exit('libtorrent session(settings, flags) is missing, PEX stays on: %s' % e)
+    ses = lt_session(lt, settings, disk_io)
+    got = ses.get_settings()
+    print('disk_write_mode: %s' % got.get('disk_write_mode', 'not supported'), flush=True)
+    print('peer protocol: tcp %s, utp %s' % (got['enable_outgoing_tcp'],
+                                             got['enable_outgoing_utp']), flush=True)
     atp = lt.add_torrent_params()
     atp.ti = lt.torrent_info(torrent)
     atp.save_path = save_path
+    if disk_io:
+        atp.flags |= lt.torrent_flags.disable_pex
     h = ses.add_torrent(atp)
+    if disk_io:
+        if not h.flags() & lt.torrent_flags.disable_pex:
+            sys.exit('libtorrent did not take disable_pex')
+        print('torrent with disable_pex: PEX off', flush=True)
     last = 0.0
     while not stop:
         for a in ses.pop_alerts():
