@@ -13,6 +13,7 @@ max_queued_disk_bytes; without it the library default stays.
 import argparse
 import json
 import os
+import platform
 import signal
 import sys
 import time
@@ -25,6 +26,10 @@ REPORTED = ('aio_threads', 'hashing_threads', 'disk_write_mode', 'disk_io_write_
             'disk_io_read_mode', 'max_queued_disk_bytes', 'send_buffer_watermark',
             'connections_limit', 'file_pool_size', 'checking_mem_usage',
             'enable_outgoing_tcp', 'enable_outgoing_utp')
+
+# The plugins of a session from session_params, which lt_session makes only
+# for a selected disk I/O; the other session has none. No binding lists them.
+DEFAULT_PLUGINS = ['ut_pex (off by the torrent flag disable_pex)', 'ut_metadata', 'smart_ban']
 
 
 def main():
@@ -61,6 +66,9 @@ def main():
     print('libtorrent %s settings: %s' % (lt.__version__, json.dumps(effective)), flush=True)
 
     st = {'version': lt.__version__, 'settings': effective,
+          'plugins': DEFAULT_PLUGINS if a.disk_io else [],
+          'environment': {'os': platform.freedesktop_os_release()['PRETTY_NAME'],
+                          'python': platform.python_version()},
           'finished': None, 'seeding': False, 'error': '',
           'cpu_at_add_s': time.process_time(), 'added': time.time()}
     atp = bt.lt_params(lt, a.torrent, a.save_path, a.disk_io)
