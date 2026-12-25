@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # shellcheck shell=bash
-# The libtorrent 2.1 client in a container. Source this file after lib.sh.
+# The libtorrent 2.1 client in a container. Source this file; the
+# functions need lib.sh.
 
 LT21_IMAGE=${LT21_IMAGE:-ezio-fuse-e2e-libtorrent-2.1}
 # Earlier 2.1 versions have bugs in the pread disk I/O.
