@@ -15,7 +15,7 @@
 #   COMMIT       commit under test, for the output
 #   LT21_IMAGE   image that tests/e2e/libtorrent/build.sh made before the run
 #
-# The setups run in turn, in a new order in each repetition, with cold caches.
+# The setups run in turn with cold caches; each repetition rotates the order.
 # The other end is always native EZIO on tmpfs, on its own half of the CPUs.
 # Output in LOG_DIR: result.json (its layout is in report.py) and summary.md.
 # A speed never fails the run; a wrong byte does.

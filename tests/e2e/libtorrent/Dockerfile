@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# A libtorrent 2.1 client for transfer.sh. The test mounts bt.py and the
-# data; the image has only Python and the bindings.
+# A libtorrent 2.1 client for transfer.sh and the benchmark (bench.sh). Both
+# mount bt.py and the data; the image has only Python and the bindings.
 FROM debian:sid
 
 ARG MIN_VERSION=2.1.3
