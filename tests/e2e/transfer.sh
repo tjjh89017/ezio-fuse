@@ -22,7 +22,7 @@
 #   IMAGE_MIB    size of the source and target devices (default 1024)
 #   TIMEOUT      seconds for the seeder check and for the download (default 900)
 #   FILL_SEED    seed of the files of the source (default random)
-#   LT21_IMAGE   image of tests/e2e/libtorrent, built before the test
+#   LT21_IMAGE   image that tests/e2e/libtorrent/build.sh made before the test
 #                (default ezio-fuse-e2e-libtorrent-2.1)
 #   CLIENT_OPTION  --file-allocation of an aria2 leecher (default prealloc),
 #                disk_write_mode of a libtorrent leecher (default: library),
@@ -41,6 +41,8 @@ set -euo pipefail
 
 # shellcheck source=lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=libtorrent/client.sh
+source "$E2E_DIR/libtorrent/client.sh"
 
 SEEDER=${1:?usage: transfer.sh SEEDER LEECHER}
 LEECHER=${2:?usage: transfer.sh SEEDER LEECHER}
@@ -48,9 +50,6 @@ BLOCK_SIZE=${BLOCK_SIZE:-4096}
 IMAGE_MIB=${IMAGE_MIB:-1024}
 TIMEOUT=${TIMEOUT:-900}
 CLIENT_OPTION=${CLIENT_OPTION:-}
-LT21_IMAGE=${LT21_IMAGE:-ezio-fuse-e2e-libtorrent-2.1}
-# Earlier 2.1 versions have bugs in the pread disk I/O.
-LT21_MIN_VERSION=2.1.3
 ARIA2_ALLOC=prealloc
 LT_WRITE_MODE=
 PART_FILES=0
@@ -132,11 +131,8 @@ if [[ $SEEDER == ezio || $LEECHER == ezio ]]; then
 		tee -a "$LOG_DIR/versions.txt"
 fi
 if [[ $SEEDER == libtorrent-2.1-* || $LEECHER == libtorrent-2.1-* ]]; then
-	need_cmd docker
-	docker image inspect "$LT21_IMAGE" > /dev/null || die "no image $LT21_IMAGE: build tests/e2e/libtorrent"
-	docker run --rm --pull=never "$LT21_IMAGE" \
-		-c 'import libtorrent as lt; print("python3-libtorrent in the container", lt.__version__)' |
-		tee -a "$LOG_DIR/versions.txt"
+	lt21_version
+	echo "python3-libtorrent in the container $LT21_VERSION" | tee -a "$LOG_DIR/versions.txt"
 fi
 if [[ $SEEDER == transmission || $LEECHER == transmission ]]; then
 	need_cmd transmission-daemon
@@ -263,15 +259,6 @@ log "source $SRC_DEV sha256 $SRC_SHA, target $TGT_DEV"
 # CPID is a child of this script. MAIN_PID is the client process itself; it
 # differs for a container, where CPID is the docker command.
 declare -A CPID=() MAIN_PID=() CKIND=() CEND=() NWPID=()
-
-# container_pid ROLE NAME: set MAIN_PID to the host pid of the container.
-container_pid() {
-	local pid
-	alive "${CPID[$1]}" || die "the $1 container exited at start"
-	pid=$(docker inspect -f '{{.State.Pid}}' "$2" 2> /dev/null) || return 1
-	((pid > 0)) || return 1
-	MAIN_PID[$1]=$pid
-}
 
 # show_container ROLE: where the client and its ezio-fuse run.
 show_container() {
@@ -404,19 +391,9 @@ start_client() {
 		;;
 	libtorrent-2.1-*)
 		container=ezio-fuse-e2e-$role-$$
-		UNDO+=("docker rm -f $container > /dev/null 2>&1")
-		# The mount exists already, so the bind mount of its parent has it.
-		# rslave: an unmount on the host reaches the container too. The paths
-		# are those of the host, so that /proc/PID/maps shows them alike.
-		docker run --rm --pull=never --name "$container" --network host -e SWARM_IP \
-			--mount "type=bind,src=$PY,dst=/bt.py,readonly" \
-			--mount "type=bind,src=$TORRENT,dst=$TORRENT,readonly" \
-			--mount "type=bind,src=$dir,dst=$dir" \
-			--mount "type=bind,src=$target,dst=$target,bind-propagation=rslave" \
-			"$LT21_IMAGE" /bt.py lt-run "$TORRENT" "$target" "$port" "$dir/status.json" \
-			"" "$PROTOCOL" "${kind#libtorrent-2.1-}" "$LT21_MIN_VERSION" \
-			< /dev/null > "$log" 2>&1 &
-		pid=$!
+		lt21_start "$container" "$log" "$TORRENT" "$dir" "$target" "$PY" lt-run "$TORRENT" "$target" \
+			"$port" "$dir/status.json" "" "$PROTOCOL" "${kind#libtorrent-2.1-}" "$LT21_MIN_VERSION"
+		pid=$LT21_DOCKER_PID
 		CKIND[$role]=lt
 		CEND[$role]=$dir/status.json
 		;;
@@ -482,9 +459,9 @@ start_client() {
 	MAIN_PID[$role]=$pid
 	PIDS+=("$pid")
 	if [[ -n $container ]]; then
-		wait_until "$WAIT_TIMEOUT" "container of the $role" container_pid "$role" "$container"
-		pid=${MAIN_PID[$role]}
-		PIDS+=("$pid")
+		lt21_wait_pid "$container"
+		pid=$LT21_PID
+		MAIN_PID[$role]=$pid
 		show_container "$role"
 	fi
 	python3 -u "$PY" netwatch "$LOG_DIR/net-outside-$role.txt" "$pid" \

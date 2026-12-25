@@ -85,6 +85,32 @@ def lt_default_disk_io(version):
     return 'mmap storage (2.0 default)' if version >= (2, 0) else 'pread/pwrite (1.x)'
 
 
+def lt_check(lt, disk_io='', min_version=''):
+    """End the program when the library is too old or has no backend DISK_IO."""
+    if min_version and version_tuple(lt.__version__) < version_tuple(min_version):
+        sys.exit('libtorrent %s is older than %s' % (lt.__version__, min_version))
+    # The library takes an unknown name as the default without an error, and
+    # its getter never shows the selection, so check the request here.
+    if disk_io and disk_io not in LT_DISK_IO:
+        sys.exit('unknown disk I/O backend: %s' % disk_io)
+    if disk_io and not hasattr(lt.session_params, 'disk_io_constructor'):
+        sys.exit('libtorrent %s cannot select a disk I/O backend' % lt.__version__)
+
+
+def lt_settings(port):
+    """Settings of every session: one address, no discovery of peers."""
+    return {
+        'listen_interfaces': '%s:%d' % (SWARM_IP, int(port)),
+        'outgoing_interfaces': SWARM_IP,
+        'enable_dht': False,
+        'enable_lsd': False,
+        'enable_upnp': False,
+        'enable_natpmp': False,
+        # Seeder and leecher share 127.0.0.1.
+        'allow_multiple_connections_per_ip': True,
+    }
+
+
 def lt_session(lt, settings, disk_io):
     if not disk_io:
         # flags 0: no default plugins, so no ut_pex (PEX) and no ut_metadata.
@@ -102,36 +128,37 @@ def lt_session(lt, settings, disk_io):
     return lt.session(params)
 
 
+def lt_params(lt, torrent, save_path, disk_io):
+    atp = lt.add_torrent_params()
+    atp.ti = lt.torrent_info(torrent)
+    atp.save_path = save_path
+    if disk_io:
+        atp.flags |= lt.torrent_flags.disable_pex
+    return atp
+
+
+def lt_add(lt, ses, atp, disk_io):
+    h = ses.add_torrent(atp)
+    if disk_io:
+        if not h.flags() & lt.torrent_flags.disable_pex:
+            sys.exit('libtorrent did not take disable_pex')
+        print('torrent with disable_pex: PEX off', flush=True)
+    return h
+
+
 def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp',
            disk_io='', min_version=''):
     import libtorrent as lt
     version = version_tuple(lt.__version__)
-    if min_version and version < version_tuple(min_version):
-        sys.exit('libtorrent %s is older than %s' % (lt.__version__, min_version))
-    # The library takes an unknown name as the default without an error, and
-    # its getter never shows the selection, so check the request here.
-    if disk_io and disk_io not in LT_DISK_IO:
-        sys.exit('unknown disk I/O backend: %s' % disk_io)
-    if disk_io and not hasattr(lt.session_params, 'disk_io_constructor'):
-        sys.exit('libtorrent %s cannot select a disk I/O backend' % lt.__version__)
+    lt_check(lt, disk_io, min_version)
     print('libtorrent %s, disk I/O: %s' % (
         lt.__version__, disk_io + ' (requested)' if disk_io else lt_default_disk_io(version)),
         flush=True)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
-    settings = {
-        'listen_interfaces': '%s:%d' % (SWARM_IP, int(port)),
-        'outgoing_interfaces': SWARM_IP,
-        'enable_dht': False,
-        'enable_lsd': False,
-        'enable_upnp': False,
-        'enable_natpmp': False,
-        # Seeder and leecher share 127.0.0.1.
-        'allow_multiple_connections_per_ip': True,
-        'alert_mask': alert_mask(lt),
-        'user_agent': 'ezio-fuse-e2e',
-    }
+    settings = lt_settings(port)
+    settings.update({'alert_mask': alert_mask(lt), 'user_agent': 'ezio-fuse-e2e'})
     if write_mode:
         settings['disk_write_mode'] = LT_WRITE_MODES[write_mode]
     tcp, utp = LT_PROTOCOLS[protocol or 'tcp']
@@ -142,16 +169,7 @@ def lt_run(torrent, save_path, port, status_file, write_mode='', protocol='tcp',
     print('disk_write_mode: %s' % got.get('disk_write_mode', 'not supported'), flush=True)
     print('peer protocol: tcp %s, utp %s' % (got['enable_outgoing_tcp'],
                                              got['enable_outgoing_utp']), flush=True)
-    atp = lt.add_torrent_params()
-    atp.ti = lt.torrent_info(torrent)
-    atp.save_path = save_path
-    if disk_io:
-        atp.flags |= lt.torrent_flags.disable_pex
-    h = ses.add_torrent(atp)
-    if disk_io:
-        if not h.flags() & lt.torrent_flags.disable_pex:
-            sys.exit('libtorrent did not take disable_pex')
-        print('torrent with disable_pex: PEX off', flush=True)
+    h = lt_add(lt, ses, lt_params(lt, torrent, save_path, disk_io), disk_io)
     last = 0.0
     while not stop:
         for a in ses.pop_alerts():
