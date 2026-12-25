@@ -258,10 +258,12 @@ jobs:
           # The other cases use TCP; uTP can stall for 60 s, well inside
           # the download timeout of 900 s.
           - { seeder: libtorrent, leecher: libtorrent, block-size: 1024, option: utp }
-          # libtorrent 2.1 of Debian experimental with its pread disk I/O, in
-          # a container; ezio-fuse runs on the runner itself.
+          # libtorrent 2.1 of Debian in a container; ezio-fuse runs on the
+          # runner itself. The pread disk I/O must map no file of the mount,
+          # and the mmap disk I/O must map one.
           - { seeder: libtorrent-2.1-pread, leecher: libtorrent-2.1-pread, block-size: 1024 }
           - { seeder: libtorrent, leecher: libtorrent-2.1-pread, block-size: 4096 }
+          - { seeder: libtorrent, leecher: libtorrent-2.1-mmap, block-size: 1024 }
           - { seeder: transmission, leecher: transmission, block-size: 4096 }
           - { seeder: transmission, leecher: transmission, block-size: 1024 }
           - { seeder: qbittorrent, leecher: qbittorrent, block-size: 4096 }

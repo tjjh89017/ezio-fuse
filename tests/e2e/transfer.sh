@@ -7,7 +7,7 @@
 #
 # Usage: transfer.sh SEEDER LEECHER
 #   SEEDER, LEECHER: libtorrent, transmission, qbittorrent, aria2, ezio or
-#   libtorrent-2.1-BACKEND with the disk I/O BACKEND pread, mmap or posix.
+#   libtorrent-2.1-BACKEND with the disk I/O BACKEND pread or mmap.
 #   libtorrent-2.1 runs in a container of LT21_IMAGE; ezio-fuse and every
 #   other client run on the host.
 #   A client other than ezio reads or writes the device through ezio-fuse,
@@ -101,7 +101,7 @@ log "transfer test: seeder $SEEDER, leecher $LEECHER, ext4 block size $BLOCK_SIZ
 for c in "$SEEDER" "$LEECHER"; do
 	case $c in
 	libtorrent | transmission | qbittorrent | aria2 | ezio) ;;
-	libtorrent-2.1-pread | libtorrent-2.1-mmap | libtorrent-2.1-posix) ;;
+	libtorrent-2.1-pread | libtorrent-2.1-mmap) ;;
 	*) die "unknown client: $c" ;;
 	esac
 done
@@ -604,6 +604,8 @@ for role in seeder leecher; do
 		[[ $kind != libtorrent-2.1-pread ]] || fail "the pread disk I/O of the $role mapped a file"
 	else
 		log "storage of the $role ($kind): no mmap of files on the mount seen (pread/pwrite)"
+		# This also proves that mmap_watch finds a mapping in a container.
+		[[ $kind != libtorrent-2.1-mmap ]] || fail "the mmap disk I/O of the $role mapped no file"
 	fi
 done
 
