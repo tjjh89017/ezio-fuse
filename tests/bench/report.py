@@ -10,7 +10,11 @@ by tabs; dots in KEY make nested objects. RUNS is the CSV of bench.sh.
 Layout of the JSON. A change that breaks a reader increases "schema"; a new key
 does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
 
-  schema        1
+  schema        2. In schema 1 transfer_s of EZIO, qBittorrent and every seed
+                run had the start of a helper process in it, stop_s of EZIO
+                too, client_cpu_s of libtorrent had the start of the client,
+                and transfer_s of libtorrent had no parse of the torrent. Do
+                not compare these values and the ratios between the schemas.
   mode          "full" or "quick"
   reliable      false for a quick run: one run of a small image shows no speed
   complete      false when the job stopped before its last run
@@ -40,9 +44,17 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                   ratio     median_mb_s divided by that of the setup "ezio"
   runs          a list of every single run in the order of the job:
                   test ("restore" or "seed"), setup, repetition, bytes
-                  transfer_s, stop_s, sync_s (stop and sync: restore only)
+                  transfer_s  from directly before the request that adds the
+                              torrent to the downloading client (it parses the
+                              torrent in it) to a poll that shows 100 %
+                  stop_s      from there to the end of the client process, with
+                              the write of its queue; restore only
+                  sync_s      from there to durable data; restore only
+                  parse_s     the part of transfer_s that libtorrent needs to
+                              parse the torrent; null when not measured
                   mb_s, sync_mb_s (null for seed)
-                  client_cpu_s, fuse_cpu_s, peer_cpu_s
+                  client_cpu_s, fuse_cpu_s, peer_cpu_s (from the start to the
+                              end of transfer_s)
                   client_peak_kib, fuse_peak_kib, peer_peak_kib
                             (peak RSS, with the mapped pages of files)
                   mapped    true when the client had a file of the torrent
@@ -97,7 +109,8 @@ def read_runs(path):
                 'client_peak_kib': number(r['client_peak_kib'], int),
                 'fuse_peak_kib': number(r['fuse_peak_kib'], int),
                 'peer_peak_kib': number(r['peer_peak_kib'], int),
-                'mapped': {'yes': True, 'no': False}.get(r['mapped']), 'check': r['check']})
+                'mapped': {'yes': True, 'no': False}.get(r['mapped']), 'check': r['check'],
+                'parse_s': number(r['parse_s'])})
     return runs
 
 
@@ -195,7 +208,7 @@ def main():
         if status:
             s.update(version=status['version'], settings=status['settings'])
         setups[name] = s
-    d = {'schema': 1, 'mode': f['mode'], 'reliable': f['mode'] == 'full',
+    d = {'schema': 2, 'mode': f['mode'], 'reliable': f['mode'] == 'full',
          'complete': bool(f.get('complete')), 'repetitions': f['repetitions'],
          'source': f['source'], 'job': f['job'], 'platform': f['platform'], 'data': f['data'],
          'versions': f['versions'], 'setups': setups, 'results': make_results(runs, setups),

@@ -343,11 +343,13 @@ def qb_add(url, torrent, save_path):
                   'filename="%s"\r\nContent-Type: application/x-bittorrent\r\n\r\n'
                   % (boundary, os.path.basename(torrent))).encode() + data + b'\r\n')
     parts.append(('--%s--\r\n' % boundary).encode())
+    started = time.time()
     out = http(url + '/api/v2/torrents/add', b''.join(parts),
                {'Content-Type': 'multipart/form-data; boundary=%s' % boundary})
     print('qbittorrent add: %s' % out.decode(errors='replace'))
     if out.strip() not in (b'Ok.', b''):
         raise RuntimeError('qbittorrent refused the torrent')
+    return started
 
 
 QB_DONE = ('uploading', 'stalledUP', 'queuedUP', 'forcedUP', 'pausedUP', 'stoppedUP')
@@ -400,7 +402,10 @@ def ezio_add(addr, torrent, save_path, seed=False):
                             max_uploads=4, max_connections=8)
     with open(torrent, 'rb') as f:
         r.torrent = f.read()
-    ezio_stub(addr).AddTorrent(r, timeout=30)
+    stub = ezio_stub(addr)
+    started = time.time()
+    stub.AddTorrent(r, timeout=30)
+    return started
 
 
 def ezio_shutdown(addr):

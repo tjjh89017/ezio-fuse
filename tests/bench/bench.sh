@@ -15,6 +15,15 @@
 #   COMMIT       commit under test, for the output
 #   LT21_IMAGE   image that tests/e2e/libtorrent/build.sh made before the run
 #
+# The timed interval of both tests: it starts directly before the request that
+# adds the torrent to the downloading client, and ends when a poll each 50 ms
+# shows 100 % and the state of a seeder. The add includes the parse of the
+# torrent and never the start of a helper or of the client. The CPU time of the
+# client starts with the interval too.
+# The stop starts after the finish with a SIGTERM and ends with the process; a
+# client that has a write queue writes it then. The sync starts there: fsync of
+# the device, sync of the ext4, or the stop of ezio-fuse with its final sync.
+#
 # The setups run in turn with cold caches; each repetition rotates the order.
 # The other end is always native EZIO on tmpfs, on its own half of the CPUs.
 # Output in LOG_DIR: result.json (its layout is in report.py) and summary.md.
@@ -82,7 +91,7 @@ fi
 mount -t tmpfs -o "size=$((size_mib * 33 / 10 + 1024))M" bench-fast "$FAST"
 mkdir -p "$WORK_DIR"
 SIZE=$((size_mib * 1048576))
-echo "test,setup,repetition,bytes,transfer_s,stop_s,sync_s,client_cpu_s,client_peak_kib,fuse_cpu_s,fuse_peak_kib,peer_cpu_s,peer_peak_kib,mapped,check" > "$CSV"
+echo "test,setup,repetition,bytes,transfer_s,stop_s,sync_s,client_cpu_s,client_peak_kib,fuse_cpu_s,fuse_peak_kib,peer_cpu_s,peer_peak_kib,mapped,check,parse_s" > "$CSV"
 
 # --- Setups -------------------------------------------------------------------
 # NAME: client, storage and max_queued_disk_bytes ("-": the library default).
@@ -282,7 +291,7 @@ ezio_start() {
 	wait_until 60 "EZIO $name gRPC" ezio_ready "$!" "$name" "127.0.0.1:$((15060 + idx))"
 }
 ezio_stop() {
-	python3 "$PY" ezio-shutdown "127.0.0.1:$((15060 + $2))" > /dev/null 2>&1 || true
+	kill -TERM "$1"
 	finewait "$1" 120 "EZIO"
 }
 
@@ -325,11 +334,15 @@ client_start() {
 	CLIENT_PID=$CLIENT_JOB
 }
 
-# client_wait SETUP: print the time when the client has the whole torrent.
+# client_wait SETUP SAVE_PATH [seed]: add the torrent, wait until the client has
+# all of it, and print the time of the add and of the finish. The libtorrent
+# client adds the torrent itself.
 client_wait() {
-	case $1 in
-	ezio) python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15062 1800 "$CLIENT_PID" ;;
-	qbittorrent-*) python3 "$BENCH_DIR/wait.py" qb "$WEBUI" 1800 "$CLIENT_PID" ;;
+	local setup=$1
+	shift
+	case $setup in
+	ezio) python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15062 1800 "$CLIENT_PID" "$TORRENT" "$@" ;;
+	qbittorrent-*) python3 "$BENCH_DIR/wait.py" qb "$WEBUI" 1800 "$CLIENT_PID" "$TORRENT" "$@" ;;
 	*) python3 "$BENCH_DIR/wait.py" lt "$STATUS" 1800 "$CLIENT_PID" ;;
 	esac
 }
@@ -337,10 +350,6 @@ client_wait() {
 # client_stop SETUP: return when the client itself has exited.
 client_stop() {
 	local end=$((SECONDS + 120))
-	if [[ $1 == ezio ]]; then
-		ezio_stop "$CLIENT_PID" 2
-		return
-	fi
 	kill -TERM "$CLIENT_PID"
 	if [[ $CLIENT_PID == "$CLIENT_JOB" ]]; then
 		finewait "$CLIENT_PID" 120 "$1"
@@ -361,6 +370,7 @@ client_reap() {
 		finewait "$CLIENT_JOB" 60 "container of $1"
 		CLIENT_RC=$EXIT_RC
 	fi
+	((CLIENT_RC == 0)) || log "$1 exited with $CLIENT_RC"
 	[[ $1 != lt* ]] || ((CLIENT_RC == 0)) || die "$1 exited with $CLIENT_RC"
 }
 
@@ -461,7 +471,7 @@ row() {
 # restore_run SETUP REPETITION [debug]
 restore_run() {
 	local v=$1 rep=$2 debug=${3:-} dir=$WORK_DIR/r tgt=$WORK_DIR/tgt.img storage
-	local tdev peer fuse='' t0 t1 t2 t3 c0=0 f0='' p0 check=ok flags=()
+	local tdev peer fuse='' called times t0 t1 t2 t3 c0 f0 p0 c1 f1 p1 parse='' check=ok flags=()
 	read -r _ storage _ <<< "${SETUPS[$v]}"
 	[[ -z $debug ]] || flags=(--debug)
 	rm -rf "$dir" "$tgt"
@@ -478,28 +488,23 @@ restore_run() {
 	fi
 	drop_caches
 	ezio_start peer "$PEER_CPUS" 1 peer-seeder
-	python3 "$PY" ezio-add 127.0.0.1:15061 "$TORRENT" "$SRC_DEV" seed > /dev/null
-	python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 120 "$peer" > /dev/null
+	python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 120 "$peer" "$TORRENT" "$SRC_DEV" seed > /dev/null
 	if [[ $storage == ezio-fuse ]]; then
 		start_fuse restore "$tdev" "$dir/sda1" --rw "${flags[@]}"
 		fuse=${FUSE_PID[restore]}
 	fi
-	client_start "$v" "$dir"
+	# The libtorrent client adds the torrent when it starts.
 	p0=$(cpu "$peer") f0=$(cpu "$fuse")
-	case $v in
-	ezio)
-		c0=$(cpu "$CLIENT_PID") t0=$(now)
-		python3 "$PY" ezio-add 127.0.0.1:15062 "$TORRENT" "$tdev" > /dev/null
-		;;
-	qbittorrent-*)
-		c0=$(cpu "$CLIENT_PID") t0=$(now)
-		python3 "$PY" qb-add "$WEBUI" "$TORRENT" "$dir" > /dev/null
-		;;
-	esac
-	t1=$(client_wait "$v")
-	local client_cpu fuse_cpu peer_cpu client_peak fuse_peak peer_peak
-	client_cpu=$(sub "$(cpu "$CLIENT_PID")" "$c0") peer_cpu=$(sub "$(cpu "$peer")" "$p0")
-	fuse_cpu=$(sub "$(cpu "$fuse")" "$f0")
+	client_start "$v" "$dir"
+	c0=$(cpu "$CLIENT_PID") called=$(now)
+	if [[ $storage == device ]]; then
+		times=$(client_wait "$v" "$tdev")
+	else
+		times=$(client_wait "$v" "$dir")
+	fi
+	read -r t0 t1 <<< "$times"
+	local client_peak fuse_peak peer_peak
+	c1=$(cpu "$CLIENT_PID") p1=$(cpu "$peer") f1=$(cpu "$fuse")
 	client_peak=$(peak_kib "$CLIENT_PID") fuse_peak=$(peak_kib "$fuse") peer_peak=$(peak_kib "$peer")
 	client_mapped "$v" "$dir"
 	# Stop the client: it writes its queue and closes its files. Then make
@@ -513,9 +518,14 @@ restore_run() {
 	esac
 	t3=$(now)
 	client_reap "$v"
-	ezio_stop "$peer" 1
+	ezio_stop "$peer"
 	if [[ $v == lt* ]]; then
-		t0=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["added"])' "$STATUS")
+		times=$(python3 -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+print("%.2f %.3f" % (s["cpu_at_add_s"], s["parse_s"]))' "$STATUS")
+		read -r c0 parse <<< "$times"
+	else
+		log "restore $v repetition $rep: the helper needed $(sub "$t0" "$called") s before the add, not counted"
 	fi
 	[[ $v == ezio ]] || fact_json "setups.$v.status" "$(cat "$STATUS")"
 	[[ -z $debug ]] || fuse_count restore "$v"
@@ -534,7 +544,8 @@ restore_run() {
 	rm -f "$tgt"
 	[[ -z $debug ]] || return 0
 	row restore "$v" "$rep" "$BYTES" "$(sub "$t1" "$t0")" "$(sub "$t2" "$t1")" "$(sub "$t3" "$t2")" \
-		"$client_cpu" "$client_peak" "$fuse_cpu" "$fuse_peak" "$peer_cpu" "$peer_peak" "$MAPPED" "$check"
+		"$(sub "$c1" "$c0")" "$client_peak" "$(sub "$f1" "$f0")" "$fuse_peak" "$(sub "$p1" "$p0")" "$peer_peak" \
+		"$MAPPED" "$check" "$parse"
 	log "restore $v repetition $rep: transfer $(sub "$t1" "$t0") s, stop $(sub "$t2" "$t1") s, sync $(sub "$t3" "$t2") s, check $check"
 }
 
@@ -542,7 +553,7 @@ restore_run() {
 # seed_run SETUP REPETITION [debug]
 seed_run() {
 	local v=$1 rep=$2 debug=${3:-} dir=$WORK_DIR/s tgt=$FAST/tgt.img storage
-	local tdev peer fuse='' t0 t1 c0 f0 p0 check=ok flags=()
+	local tdev peer fuse='' called times t0 t1 c0 f0 p0 c1 f1 p1 check=ok flags=()
 	read -r _ storage _ <<< "${SETUPS[$v]}"
 	[[ -z $debug ]] || flags=(--debug)
 	rm -rf "$dir" "$tgt"
@@ -560,20 +571,18 @@ seed_run() {
 		;;
 	esac
 	client_start "$v" "$dir"
-	[[ $v != ezio ]] || python3 "$PY" ezio-add 127.0.0.1:15062 "$TORRENT" "$TEST_SRC_DEV" seed > /dev/null
-	client_wait "$v" > /dev/null
+	client_wait "$v" "$TEST_SRC_DEV" seed > /dev/null
 	# The seeder has checked its data; the transfer starts with cold caches.
 	drop_caches
 	ezio_start peer "$PEER_CPUS" 1 peer-leecher
-	c0=$(cpu "$CLIENT_PID") p0=$(cpu "$peer") f0=$(cpu "$fuse") t0=$(now)
-	python3 "$PY" ezio-add 127.0.0.1:15061 "$TORRENT" "$tdev" > /dev/null
-	t1=$(python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 1800 "$peer")
-	local client_cpu fuse_cpu peer_cpu client_peak fuse_peak peer_peak
-	client_cpu=$(sub "$(cpu "$CLIENT_PID")" "$c0") peer_cpu=$(sub "$(cpu "$peer")" "$p0")
-	fuse_cpu=$(sub "$(cpu "$fuse")" "$f0")
+	c0=$(cpu "$CLIENT_PID") p0=$(cpu "$peer") f0=$(cpu "$fuse") called=$(now)
+	times=$(python3 "$BENCH_DIR/wait.py" ezio 127.0.0.1:15061 1800 "$peer" "$TORRENT" "$tdev")
+	read -r t0 t1 <<< "$times"
+	local client_peak fuse_peak peer_peak
+	c1=$(cpu "$CLIENT_PID") p1=$(cpu "$peer") f1=$(cpu "$fuse")
 	client_peak=$(peak_kib "$CLIENT_PID") fuse_peak=$(peak_kib "$fuse") peer_peak=$(peak_kib "$peer")
 	client_mapped "$v" "$dir"
-	ezio_stop "$peer" 1
+	ezio_stop "$peer"
 	client_stop "$v"
 	client_reap "$v"
 	case $storage in
@@ -591,8 +600,10 @@ seed_run() {
 	rm -f "$tgt"
 	[[ -z $debug ]] || return 0
 	row seed "$v" "$rep" "$BYTES" "$(sub "$t1" "$t0")" "" "" \
-		"$client_cpu" "$client_peak" "$fuse_cpu" "$fuse_peak" "$peer_cpu" "$peer_peak" "$MAPPED" "$check"
-	log "seed $v repetition $rep: transfer $(sub "$t1" "$t0") s, check $check"
+		"$(sub "$c1" "$c0")" "$client_peak" "$(sub "$f1" "$f0")" "$fuse_peak" "$(sub "$p1" "$p0")" "$peer_peak" \
+		"$MAPPED" "$check" ""
+	log "seed $v repetition $rep: transfer $(sub "$t1" "$t0") s, check $check;" \
+		"the helper needed $(sub "$t0" "$called") s before the add, not counted"
 }
 
 # --- Runs: each repetition rotates the order of the setups ----------------
