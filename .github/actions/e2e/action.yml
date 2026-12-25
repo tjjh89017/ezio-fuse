@@ -110,15 +110,7 @@ runs:
     - name: Build the libtorrent 2.1 image
       if: inputs.suite == 'transfer' && (startsWith(inputs.seeder, 'libtorrent-2.1-') || startsWith(inputs.leecher, 'libtorrent-2.1-'))
       shell: bash
-      run: |
-        set -euo pipefail
-        # A mirror of Debian can be out of sync for some minutes.
-        for try in 1 2 3; do
-          docker build --pull -t ezio-fuse-e2e-libtorrent-2.1 tests/e2e/libtorrent && exit 0
-          echo "image build $try failed"
-          sleep 30
-        done
-        exit 1
+      run: bash tests/e2e/libtorrent/build.sh
 
     # The torrent maker of Clonezilla and the EZIO peer come from EZIO master.
     - name: Check out EZIO
