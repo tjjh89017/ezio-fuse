@@ -9,11 +9,11 @@ inputs:
     description: 'Architecture of the ezio-fuse build artifact'
     required: true
   seeder:
-    description: 'transfer: libtorrent, libtorrent-2.1-pread, transmission, qbittorrent, aria2 or ezio'
+    description: 'transfer: libtorrent, libtorrent-2.1-pread, libtorrent-2.1-mmap, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   leecher:
-    description: 'transfer: libtorrent, libtorrent-2.1-pread, transmission, qbittorrent, aria2 or ezio'
+    description: 'transfer: libtorrent, libtorrent-2.1-pread, libtorrent-2.1-mmap, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   block-size:
