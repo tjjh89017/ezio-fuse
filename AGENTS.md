@@ -138,6 +138,19 @@ byte fails it, never a speed.
 - Each job writes a table to its summary and uploads an artifact
   `bench-result-*` with one JSON file. `tests/bench/report.py` describes the
   layout of the JSON.
-- Compare ratios to EZIO, not MB/s, between two jobs or two runs, because the
-  machines differ. Disk numbers of hosted runners are noisy: a difference of
-  about 0.1 in a ratio shows nothing.
+- One job is one machine. A ratio to EZIO is sound only between setups of the
+  same job of the same run.
+- Do not compare ratios between two runs, two machine types, amd64 and arm64,
+  or a tmpfs job and a disk job. In the first full run, the same job on the
+  same commit gave 0.22 on one runner type and 0.40 on another for one setup.
+- The one exception between two runs: compare tmpfs jobs, and only when the
+  recorded `cpu_model` is the same.
+- On disk, the noise inside one job can be larger than 0.1. Use the direction
+  of a large gap, not the value. Look at the minimum and maximum of the EZIO
+  runs first.
+- "Restore with stop and sync" includes the shutdown of the client. On tmpfs
+  EZIO takes longer to stop than libtorrent, so this column is not a write
+  speed there.
+- The finish time of qBittorrent has a resolution of about 1.5 s.
+- libtorrent 2.0 and 2.1 differ in more than the disk backend: the library
+  version, the default plugins, and the container with its own distribution.
