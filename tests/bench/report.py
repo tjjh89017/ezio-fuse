@@ -53,7 +53,8 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                   failed    number of these other runs
                   median_mb_s, min_mb_s, max_mb_s (null without a good run)
                   ratio     median_mb_s divided by that of the setup "ezio"
-  runs          a list of every single run in the order of the job:
+  runs          a list of every single run in the order of the job, which is
+                the same in every job of a test with the same setups:
                   test ("restore" or "seed"), setup, repetition, bytes
                   transfer_s  from directly before the request that adds the
                               torrent to the downloading client (it parses the
