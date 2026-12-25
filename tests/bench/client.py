@@ -72,6 +72,9 @@ def main():
           'finished': None, 'seeding': False, 'error': '',
           'cpu_at_add_s': time.process_time(), 'added': time.time()}
     atp = bt.lt_params(lt, a.torrent, a.save_path, a.disk_io)
+    # By default a torrent starts paused until the session looks at its queue,
+    # 0.5 s later. EZIO and qBittorrent start it at once.
+    atp.flags ^= atp.flags & (lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
     st['parse_s'] = time.time() - st['added']
     h = bt.lt_add(lt, ses, atp, a.disk_io)
     while not stop:
