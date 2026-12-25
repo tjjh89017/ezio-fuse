@@ -42,6 +42,27 @@ if [[ $STORAGE == tmpfs ]]; then
 else
 	WORK_DIR=$DISK_BASE/bench-work
 fi
+export WORK_DIR
+BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# This sets the cleanup trap, so it comes before every change of the system.
+# shellcheck source=../e2e/lib.sh
+source "$BENCH_DIR/../e2e/lib.sh"
+# shellcheck source=../e2e/libtorrent/client.sh
+source "$E2E_DIR/libtorrent/client.sh"
+need_root
+PY=$E2E_DIR/bt.py
+CSV=$LOG_DIR/runs.csv
+FACTS=$LOG_DIR/facts.tsv
+rm -f "$LOG_DIR/summary.md" "$LOG_DIR/result.json" "$FACTS"
+
+# report: write the output from the runs so far.
+report() {
+	python3 "$BENCH_DIR/report.py" "$FACTS" "$CSV" "$LOG_DIR/result.json" "$LOG_DIR/summary.md"
+}
+# A failed job also reports the runs that it has.
+UNDO+=("[[ -s $LOG_DIR/summary.md || ! -s $FACTS ]] || report"
+	"! is_mounted $FAST || umount $FAST" "rm -rf $DISK_BASE/bench-work")
+
 mkdir -p "$FAST"
 avail_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
 disk_mib=$(($(df -k --output=avail "$DISK_BASE" | tail -n 1) / 1024))
@@ -60,26 +81,8 @@ if ((QUICK)); then
 fi
 mount -t tmpfs -o "size=$((size_mib * 33 / 10 + 1024))M" bench-fast "$FAST"
 mkdir -p "$WORK_DIR"
-export WORK_DIR
-BENCH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=../e2e/lib.sh
-source "$BENCH_DIR/../e2e/lib.sh"
-# shellcheck source=../e2e/libtorrent/client.sh
-source "$E2E_DIR/libtorrent/client.sh"
-PY=$E2E_DIR/bt.py
 SIZE=$((size_mib * 1048576))
-CSV=$LOG_DIR/runs.csv
-FACTS=$LOG_DIR/facts.tsv
-
-# report: write the output from the runs so far.
-report() {
-	python3 "$BENCH_DIR/report.py" "$FACTS" "$CSV" "$LOG_DIR/result.json" "$LOG_DIR/summary.md"
-}
-# A failed job also reports the runs that it has.
-UNDO+=("[[ -s $LOG_DIR/summary.md ]] || report" "umount $FAST" "rm -rf $DISK_BASE/bench-work")
-rm -f "$LOG_DIR/summary.md" "$LOG_DIR/result.json"
 echo "test,setup,repetition,bytes,transfer_s,stop_s,sync_s,client_cpu_s,client_peak_kib,fuse_cpu_s,fuse_peak_kib,peer_cpu_s,peer_peak_kib,mapped,check" > "$CSV"
-: > "$FACTS"
 
 # --- Setups -------------------------------------------------------------------
 # NAME: client, storage and max_queued_disk_bytes ("-": the library default).
@@ -100,7 +103,6 @@ RESTORE=("${SEED[@]}" qbittorrent-fuse)
 # Setups that also run once with --debug to count the FUSE requests.
 DIAG_SETUPS=(lt20-fuse lt21-pread-fuse)
 
-need_root
 need_cmd mkfs.ext4 opentracker python3 qbittorrent-nox taskset losetup docker
 for t in "${TESTS[@]}"; do
 	[[ $t == restore || $t == seed ]] || die "unknown test: $t"
