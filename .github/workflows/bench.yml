@@ -1,19 +1,46 @@
-name: Bench EZIO
-# Temporary: restore and seed with ezio-fuse compared with native EZIO.
+name: Benchmark
+# Speed of BitTorrent clients on ezio-fuse against native EZIO. Not a required
+# check, and no speed fails it; only a failed transfer or a wrong byte does.
+# Start a full run by hand: gh workflow run bench.yml -f mode=full
 on:
+  schedule:
+    # Sunday, apart from the stress run on Saturday and the CI run on Monday.
+    - cron: '41 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'full, or quick (small image, one repetition, not reliable)'
+        type: choice
+        options: [full, quick]
+        default: full
+  # A push to such a branch starts a full run, also for a change of this file
+  # that is not on main yet.
   push:
     branches:
-      - bench/ezio-compare
+      - 'bench/run*'
+  # A quick run, to keep the benchmark working and to show a large regression.
+  pull_request:
+    paths:
+      - internal/**
+      - cmd/**
+      - go.mod
+      - tests/bench/**
+      - tests/e2e/lib.sh
+      - tests/e2e/bt.py
+      - tests/e2e/libtorrent/**
+      - .github/workflows/bench.yml
 
+# A run of one kind never cancels a run of another kind.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: bench-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 env:
-  QUICK: '0'
+  GO_VERSION: "stable"
+  APP: "ezio-fuse"
 
 jobs:
   build:
@@ -23,35 +50,62 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
+    outputs:
+      quick: ${{ steps.plan.outputs.quick }}
+      parts: ${{ steps.plan.outputs.parts }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Plan the run
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          tmpfs='{"storage": "tmpfs", "tests": "restore seed", "name": "tmpfs"}'
+          # Restore and seed on disk take too long for one job.
+          disk='{"storage": "disk", "tests": "restore", "name": "disk restore"},
+            {"storage": "disk", "tests": "seed", "name": "disk seed"}'
+          if [ "$EVENT" = pull_request ] || [ "$MODE" = quick ]; then
+            quick=1 parts="[$tmpfs]"
+          else
+            quick=0 parts="[$tmpfs, $disk]"
+          fi
+          {
+            echo "quick=$quick"
+            echo "parts=$(jq -c . <<< "$parts")"
+          } | tee -a "$GITHUB_OUTPUT"
       - name: Build
         id: build
         uses: ./.github/actions/build
         with:
           os: linux
           arch: ${{ matrix.arch }}
-          app-name: ezio-fuse
-          go-version: stable
+          app-name: ${{ env.APP }}
+          go-version: ${{ env.GO_VERSION }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.build.outputs.binary-name }}
           path: ${{ steps.build.outputs.binary-name }}
+          retention-days: 7
           if-no-files-found: error
 
   bench:
-    name: Bench (linux/${{ matrix.arch }}, ${{ matrix.storage }}, ${{ matrix.kind }})
+    name: Bench (linux/${{ matrix.arch }}, ${{ matrix.part.name }}, ${{ matrix.kind }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 180
+    # The longest job of a full run takes about 45 min.
+    timeout-minutes: 75
     needs: build
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        storage: [tmpfs, disk]
+        part: ${{ fromJSON(needs.build.outputs.parts) }}
         kind: [small, large]
+    env:
+      LABEL: ${{ matrix.arch }}-${{ matrix.part.storage }}-${{ matrix.kind }}${{ matrix.part.storage == 'disk' && format('-{0}', matrix.part.tests) || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -69,7 +123,10 @@ jobs:
             build-essential cmake make libssl-dev libgrpc-dev libgrpc++-dev \
             libprotobuf-dev protobuf-compiler-grpc libtorrent-rasterbar-dev \
             libboost-program-options-dev libspdlog-dev python3-grpcio python3-grpc-tools
+          # The package starts a system service; the benchmark runs its own.
           sudo systemctl stop opentracker 2> /dev/null || true
+      - name: Build the libtorrent 2.1 image
+        run: bash tests/e2e/libtorrent/build.sh
       - name: Check out EZIO
         uses: actions/checkout@v7
         with:
@@ -99,25 +156,47 @@ jobs:
           cp .e2e/ezio-build/ezio .e2e/ezio-bin/ezio
       - name: Run the benchmark
         env:
-          STORAGE: ${{ matrix.storage }}
+          STORAGE: ${{ matrix.part.storage }}
+          TESTS: ${{ matrix.part.tests }}
           KIND: ${{ matrix.kind }}
           ARCH: ${{ matrix.arch }}
+          QUICK: ${{ needs.build.outputs.quick }}
+          # The head of a pull request, not its test merge.
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           bin="$RUNNER_TEMP/dist/ezio-fuse-linux-$ARCH"
           chmod +x "$bin"
+          read -ra tests <<< "$TESTS"
+          # sudo-rs of the runner ignores -E, so env passes each value.
           sudo env "PATH=$PATH" "EZIO_FUSE_BIN=$bin" "LOG_DIR=$RUNNER_TEMP/bench" \
             "EZIO_SRC=$GITHUB_WORKSPACE/.e2e/ezio" "EZIO_BIN=$GITHUB_WORKSPACE/.e2e/ezio-bin/ezio" \
-            "QUICK=$QUICK" bash .github/scripts/bench-ezio.sh "$STORAGE" "$KIND"
+            "QUICK=$QUICK" "COMMIT=$COMMIT" "GITHUB_REF=$GITHUB_REF" \
+            "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME" "GITHUB_RUN_ID=$GITHUB_RUN_ID" \
+            "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+            bash tests/bench/bench.sh "$STORAGE" "$KIND" "${tests[@]}"
       - name: Write job summary
         if: always()
         run: |
           f="$RUNNER_TEMP/bench/summary.md"
-          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; else echo "No summary." >> "$GITHUB_STEP_SUMMARY"; fi
-      - name: Upload results
+          if [ -f "$f" ]; then cat "$f"; else echo "No summary."; fi >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/bench/result.json" ]; then
+            cp "$RUNNER_TEMP/bench/result.json" "$RUNNER_TEMP/bench-$LABEL.json"
+          fi
+      # One JSON file for each job; tests/bench/report.py describes its layout.
+      - name: Upload the result
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: bench-${{ matrix.arch }}-${{ matrix.storage }}-${{ matrix.kind }}
+          name: bench-result-${{ env.LABEL }}
+          path: ${{ runner.temp }}/bench-${{ env.LABEL }}.json
+          retention-days: 90
+          if-no-files-found: warn
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-logs-${{ env.LABEL }}
           path: ${{ runner.temp }}/bench
+          retention-days: 14
           if-no-files-found: warn
