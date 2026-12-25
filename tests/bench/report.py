@@ -66,7 +66,8 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                               torrent in it) to a poll that shows 100 %
                   stop_s      from there to the end of the client process, with
                               the write of its queue; restore only
-                  sync_s      from there to durable data; restore only
+                  sync_s      from there to durable data; restore only. Only
+                              the sum with stop_s is comparable between setups
                   parse_s     the part of transfer_s that libtorrent needs to
                               parse the torrent; null when not measured
                   mb_s, sync_mb_s (null for seed)
@@ -180,7 +181,8 @@ def summary(d):
             'Do not compare MB/s of two jobs: their machines can differ. Ratios are comparable '
             'only inside one job, not between runs or machine types. At 100 % a client can '
             'still have its write queue in memory; "with stop and sync" includes the write of it. '
-            'It also includes the client shutdown, so on tmpfs it is not a write speed.', '']
+            'The sum of stop and sync is comparable between setups, but not one of them alone: '
+            'the flush of the data falls in a different part for each client.', '']
     for metric, title in METRICS.items():
         rows = [r for r in d['results'] if r['metric'] == metric]
         if rows:
