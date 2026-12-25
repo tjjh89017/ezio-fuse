@@ -276,6 +276,8 @@ show_container() {
 # because libtorrent 2.1 keeps its files open only during the download.
 mmap_watch() {
 	local role=$1 pid=$2 dir=$3 samples=0 mapped=0 lines
+	# LOG_DIR can hold the files of an earlier run.
+	rm -f "$LOG_DIR/mmap-$role.txt" "$LOG_DIR/mmap-samples-$role.txt"
 	while alive "$pid"; do
 		samples=$((samples + 1))
 		if lines=$(grep -F " $dir/" "/proc/$pid/maps" 2> /dev/null); then
