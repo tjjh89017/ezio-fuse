@@ -19,6 +19,7 @@ full semantics table.
 | `.github/scripts/licenses.sh` | The license file of a release: LICENSE, then Go and each linked module |
 | `tests/e2e` | End-to-end tests on loop devices: the command line, and transfers between libtorrent, Transmission, qBittorrent and EZIO |
 | `tests/e2e/libtorrent` | Container image with libtorrent 2.1 of Debian experimental, the client `libtorrent-2.1-*` of `transfer.sh` |
+| `tests/bench` | Benchmark of BitTorrent clients on ezio-fuse against native EZIO |
 | `.github` | CI workflows and actions |
 
 ## Commands
@@ -105,7 +106,7 @@ without it, and fail instead when `CI` is set.
 - Python: packages come from apt (for example python3-libtorrent). If apt
   has no usable version of a package, use uv. Never use pip. Scripts that
   need only the standard library run with python3.
-- Shell scripts in `tests/e2e` start with `#!/usr/bin/env bash` and
+- Shell scripts in `tests/e2e` and `tests/bench` start with `#!/usr/bin/env bash` and
   `set -euo pipefail` and must pass shellcheck.
 
 ## How CI tests it
@@ -122,3 +123,21 @@ The workflow Stress (`.github/workflows/stress.yml`, not required) repeats
 random rounds of the Go tests, file operations, copy tools, mount cycles and
 transfers to find rare races, hangs and leaks. It runs each Saturday; start
 it by hand with `gh workflow run stress.yml -f minutes=60`.
+
+The workflow Benchmark (`.github/workflows/bench.yml`, not required) measures
+seed and restore of libtorrent 2.0, libtorrent 2.1 (pread) and qBittorrent on
+ezio-fuse, with native EZIO as the baseline. Only a failed transfer or a wrong
+byte fails it, never a speed.
+
+- Quick run: on a pull request that changes the daemon, the benchmark or the
+  test files that it uses. One run of a small image; its numbers are not
+  reliable.
+- Full run: each Sunday, by hand with
+  `gh workflow run bench.yml -f mode=full`, or by a push to a branch
+  `bench/run*`. Delete that branch after the run.
+- Each job writes a table to its summary and uploads an artifact
+  `bench-result-*` with one JSON file. `tests/bench/report.py` describes the
+  layout of the JSON.
+- Compare ratios to EZIO, not MB/s, between two jobs or two runs, because the
+  machines differ. Disk numbers of hosted runners are noisy: a difference of
+  about 0.1 in a ratio shows nothing.
