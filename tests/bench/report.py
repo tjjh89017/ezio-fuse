@@ -136,8 +136,10 @@ def summary(d):
     if not d['complete']:
         out += ['**The job stopped before its last run. The results are not complete.**', '']
     out += ['MB/s, 1 MB = 10^6 bytes. The ratio is to native EZIO of this job. '
-            'Do not compare MB/s of two jobs: their machines can differ. At 100 % a client can '
-            'still have its write queue in memory; "with stop and sync" includes the write of it.', '']
+            'Do not compare MB/s of two jobs: their machines can differ. Ratios are comparable '
+            'only inside one job, not between runs or machine types. At 100 % a client can '
+            'still have its write queue in memory; "with stop and sync" includes the write of it. '
+            'It also includes the client shutdown, so on tmpfs it is not a write speed.', '']
     for metric, title in METRICS.items():
         rows = [r for r in d['results'] if r['metric'] == metric]
         if rows:
