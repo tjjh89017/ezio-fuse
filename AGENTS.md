@@ -18,6 +18,7 @@ full semantics table.
 | `internal/filesystem` | Name parser, go-fuse nodes, virtual sizes, unit and mounted tests |
 | `.github/scripts/licenses.sh` | The license file of a release: LICENSE, then Go and each linked module |
 | `tests/e2e` | End-to-end tests on loop devices: the command line, and transfers between libtorrent, Transmission, qBittorrent and EZIO |
+| `tests/e2e/libtorrent` | Container image with libtorrent 2.1 of Debian experimental, the client `libtorrent-2.1-*` of `transfer.sh` |
 | `.github` | CI workflows and actions |
 
 ## Commands
@@ -113,7 +114,9 @@ CI runs `make test` as root with `CI` set, so the mounted tests in
 `internal/filesystem` run against a real FUSE mount of a regular file. It
 also runs golangci-lint, builds the release binaries, and runs the
 end-to-end tests in `tests/e2e` on loop devices, with a seeder and a leecher
-for each pair of clients.
+for each pair of clients. ezio-fuse and the clients of a transfer run on the
+runner; only libtorrent 2.1 runs in a container, because Ubuntu has no
+package of it.
 
 The workflow Stress (`.github/workflows/stress.yml`, not required) repeats
 random rounds of the Go tests, file operations, copy tools, mount cycles and

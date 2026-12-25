@@ -9,11 +9,11 @@ inputs:
     description: 'Architecture of the ezio-fuse build artifact'
     required: true
   seeder:
-    description: 'transfer: libtorrent, transmission, qbittorrent, aria2 or ezio'
+    description: 'transfer: libtorrent, libtorrent-2.1-pread, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   leecher:
-    description: 'transfer: libtorrent, transmission, qbittorrent, aria2 or ezio'
+    description: 'transfer: libtorrent, libtorrent-2.1-pread, transmission, qbittorrent, aria2 or ezio'
     required: false
     default: ''
   block-size:
@@ -105,6 +105,20 @@ runs:
         done
         ls -l /dev/fuse
         dpkg-query -W "${pkgs[@]}" || true
+
+    # Ubuntu has no libtorrent 2.1, so this client runs in a container.
+    - name: Build the libtorrent 2.1 image
+      if: inputs.suite == 'transfer' && (startsWith(inputs.seeder, 'libtorrent-2.1-') || startsWith(inputs.leecher, 'libtorrent-2.1-'))
+      shell: bash
+      run: |
+        set -euo pipefail
+        # A mirror of Debian can be out of sync for some minutes.
+        for try in 1 2 3; do
+          docker build --pull -t ezio-fuse-e2e-libtorrent-2.1 tests/e2e/libtorrent && exit 0
+          echo "image build $try failed"
+          sleep 30
+        done
+        exit 1
 
     # The torrent maker of Clonezilla and the EZIO peer come from EZIO master.
     - name: Check out EZIO

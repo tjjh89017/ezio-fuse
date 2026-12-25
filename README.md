@@ -378,8 +378,9 @@ page cache to the daemon at once (write-through); the writeback cache is off.
   no length. If ranges overlap, the page caches of the two files can differ.
 - A client that writes through a shared mmap writes back whole 4 KiB pages
   up to the file size. (libtorrent 2.0.12 writes with pwrite by default and
-  uses mmap to read.) Only a client that extends a file
-  past its extent can overwrite the next range this way.
+  uses mmap to read; libtorrent 2.1 reads and writes without mmap by
+  default.) Only a client that extends a file past its extent can overwrite
+  the next range this way.
 - A range of a file that no client wrote has no defined content: the old
   disk data or zeros. After a write through a shared mmap, the kernel can
   write the zeros after the old end of the last cached page when the file
