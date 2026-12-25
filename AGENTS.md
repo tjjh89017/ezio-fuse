@@ -148,10 +148,13 @@ byte fails it, never a speed.
 - On disk, the noise inside one job can be larger than 0.1. Use the direction
   of a large gap, not the value. Look at the minimum and maximum of the EZIO
   runs first.
-- "Restore with stop and sync" includes the shutdown of the client. The stop
-  cannot be taken out: libtorrent and qBittorrent can write their queue in it.
-  On tmpfs EZIO takes longer to stop than libtorrent, so this column is not a
-  write speed there.
+- "Restore, transfer only" can end while libtorrent or qBittorrent still holds
+  its write queue. "Restore with stop and sync" includes the write of it.
+- The sum of `stop_s` and `sync_s` is comparable between setups. One of them
+  alone is not, because the flush of the data falls in a different part for each
+  client. The likely reason, not proven: the kernel flushes a block device when
+  its last user closes it. EZIO closes the device in its stop, and ezio-fuse
+  does the same work in the sync.
 - The timed interval is the same for every client: from directly before the add
   of the torrent, with its parse, to 100 %. No client starts the torrent
   paused. The finish is exact to about 0.05 s.
