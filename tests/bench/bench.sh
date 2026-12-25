@@ -385,7 +385,9 @@ client_mapped() {
 	fi
 }
 
-# The qBittorrent profile of transfer.sh: TCP only, no partial names.
+# The qBittorrent profile of transfer.sh: TCP only, no partial names. The WebUI
+# shows a state that qBittorrent refreshes each 1500 ms by default; 50 ms is
+# also the poll of the other clients.
 qb_start() {
 	local save=$1 dir=$FAST/qb extra=()
 	rm -rf "$dir"
@@ -410,6 +412,7 @@ Session\LSDEnabled=false
 Session\PeXEnabled=false
 Session\MultiConnectionsPerIp=true
 Session\QueueingSystemEnabled=false
+Session\RefreshInterval=50
 Session\GlobalMaxRatio=-1
 Session\TorrentContentLayout=Original
 
@@ -439,7 +442,8 @@ import bt
 def get(name):
     return json.loads(bt.http(sys.argv[2] + "/api/v2/app/" + name))
 wanted = ("async_io_threads", "hashing_threads", "file_pool_size", "disk_queue_size", "disk_io_type",
-          "disk_io_read_mode", "disk_io_write_mode", "checking_memory_use", "bittorrent_protocol")
+          "disk_io_read_mode", "disk_io_write_mode", "checking_memory_use", "bittorrent_protocol",
+          "refresh_interval")
 prefs = get("preferences")
 settings = {k: prefs[k] for k in wanted if k in prefs}
 settings["libtorrent"] = get("buildInfo").get("libtorrent")
