@@ -17,7 +17,8 @@
 #
 # The timed interval of both tests: it starts directly before the request that
 # adds the torrent to the downloading client, and ends when a poll each 50 ms
-# shows 100 % and the state of a seeder. The add includes the parse of the
+# shows 100 % and the state of a seeder; qBittorrent renews its state each
+# 250 ms. The add includes the parse of the
 # torrent and never the start of a helper or of the client. The CPU time of the
 # client starts with the interval too.
 # The stop starts after the finish with a SIGTERM and ends with the process; a
@@ -394,8 +395,8 @@ client_mapped() {
 }
 
 # The qBittorrent profile of transfer.sh: TCP only, no partial names. The WebUI
-# shows a state that qBittorrent refreshes each 1500 ms by default; 50 ms is
-# also the poll of the other clients.
+# shows a state that qBittorrent renews each 1500 ms by default. A renewal
+# costs CPU time when the torrent has many files, so it is not below 250 ms.
 qb_start() {
 	local save=$1 dir=$FAST/qb extra=()
 	rm -rf "$dir"
@@ -420,7 +421,7 @@ Session\LSDEnabled=false
 Session\PeXEnabled=false
 Session\MultiConnectionsPerIp=true
 Session\QueueingSystemEnabled=false
-Session\RefreshInterval=50
+Session\RefreshInterval=250
 Session\GlobalMaxRatio=-1
 Session\TorrentContentLayout=Original
 
@@ -455,6 +456,7 @@ wanted = ("async_io_threads", "hashing_threads", "file_pool_size", "disk_queue_s
 prefs = get("preferences")
 settings = {k: prefs[k] for k in wanted if k in prefs}
 settings["libtorrent"] = get("buildInfo").get("libtorrent")
+settings["finish_resolution_s"] = prefs["refresh_interval"] / 1000
 version = bt.http(sys.argv[2] + "/api/v2/app/version").decode()
 print(json.dumps({"version": version, "settings": settings}))' "$E2E_DIR" "$WEBUI" > "$STATUS"
 }

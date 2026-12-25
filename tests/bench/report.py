@@ -37,7 +37,10 @@ does not. 1 MB is 10^6 bytes, and a value that was not measured is null.
                   storage   "device", "ezio-fuse" or "directory" (plain ext4)
                   runs_in   "host" or "container"
                   version   version of the client
-                  settings  the effective settings of the client
+                  settings  the effective settings of the client. qBittorrent
+                            has refresh_interval (ms) and finish_resolution_s:
+                            its finish is late by up to about this time, and
+                            by about 0.15 s on average with 250 ms
                   plugins   the plugins of the libtorrent session; null for
                             EZIO and qBittorrent, which do not show them
                   environment  os and, for client.py, python: the system that
