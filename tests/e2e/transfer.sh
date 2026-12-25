@@ -447,7 +447,8 @@ start_client() {
 		CEND[$role]=http://127.0.0.1:$rpc/jsonrpc
 		;;
 	ezio)
-		local addr=127.0.0.1:$((50060 + idx))
+		# Below the range that the kernel uses for outgoing connections.
+		local addr=127.0.0.1:$((15070 + idx))
 		"$EZIO_BIN" --listen "$addr" --port "$port" --allow-multiple-connections-per-ip \
 			< /dev/null > "$log" 2>&1 &
 		pid=$!
