@@ -9,6 +9,6 @@ dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 for try in 1 2 3; do
 	docker build --pull -t "$image" "$dir" && exit 0
 	echo "image build $try failed"
-	sleep 30
+	((try == 3)) || sleep 30
 done
 exit 1
