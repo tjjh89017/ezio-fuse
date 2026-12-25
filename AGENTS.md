@@ -18,7 +18,7 @@ full semantics table.
 | `internal/filesystem` | Name parser, go-fuse nodes, virtual sizes, unit and mounted tests |
 | `.github/scripts/licenses.sh` | The license file of a release: LICENSE, then Go and each linked module |
 | `tests/e2e` | End-to-end tests on loop devices: the command line, and transfers between libtorrent, Transmission, qBittorrent and EZIO |
-| `tests/e2e/libtorrent` | Container image with libtorrent 2.1 of Debian experimental, the client `libtorrent-2.1-*` of `transfer.sh` |
+| `tests/e2e/libtorrent` | Container image with the newest libtorrent of Debian sid or experimental, for the clients `libtorrent-2.1-pread` and `libtorrent-2.1-mmap` of `transfer.sh`; `client.sh` has the minimum version |
 | `tests/bench` | Benchmark of BitTorrent clients on ezio-fuse against native EZIO |
 | `.github` | CI workflows and actions |
 
